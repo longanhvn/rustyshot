@@ -355,8 +355,10 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<HotKey> {
             "super" | "cmd" | "win" | "meta" => mods |= Modifiers::META,
             "printscreen" | "prtsc" | "prtscr" => key_code = Some(Code::PrintScreen),
             other => {
-                let candidate = if other.len() == 1 {
-                    let ch = other.chars().next().unwrap().to_ascii_uppercase();
+                let candidate = if other.len() == 1
+                    && let Some(first_ch) = other.chars().next()
+                {
+                    let ch = first_ch.to_ascii_uppercase();
                     if ch.is_ascii_alphabetic() {
                         format!("Key{ch}")
                     } else if ch.is_ascii_digit() {
@@ -393,6 +395,10 @@ mod tests {
         assert!(parse_hotkey_spec("PrintScreen").is_some());
         assert!(parse_hotkey_spec("Alt+F1").is_some());
         assert!(parse_hotkey_spec("").is_none());
+        assert!(parse_hotkey_spec("+++").is_none());
+        assert!(parse_hotkey_spec("Ctrl+").is_none());
+        assert!(parse_hotkey_spec("Ctrl+Shift+9").is_some());
+        assert!(parse_hotkey_spec("InvalidKeyName").is_none());
     }
 
     #[test]

@@ -2,6 +2,21 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.3.22] - 2026-12-01
+### Cải thiện độ ổn định, đa màn hình DPI hỗn hợp & sửa lỗi trọng tâm (từ v0.3.18 – v0.3.22)
+- **Hỗ trợ chuẩn xác 2 màn hình khác DPI (ví dụ `150%` + `100%`) & kéo cửa sổ giữa các màn hình (`v0.3.18` – `v0.3.20`):**
+  - Khắc phục triệt để lỗi `WM_DPICHANGED` của Windows/winit tự ý co méo kích thước `SetWindowPos` khi mở lớp phủ chọn vùng xuyên qua 2 màn hình khác DPI (`win32_set_window_bounds`, `win32_get_raw_rect`, `overlay_target_bounds`).
+  - Tự động co gọn và đẩy cửa sổ `Dashboard` / `Editor` nằm trọn trong vùng làm việc (`rcWork`) khi kéo từ màn `100%` sang màn `150%` (`win32_clamp_window_to_work_area`), hạ kích thước tối thiểu xuống `[640, 420]`.
+  - Chuẩn hóa khung viền đỏ quay video (`render_recording_floating_bar`) theo đúng DPI thực tế của từng màn hình (`fctx.pixels_per_point()`), giới hạn kích thước cửa sổ ảnh ghim (`Pin`) ở mức `88%` kích thước màn hình hiện tại, và kẹp các hộp thoại popup (`Select Window`, `Add Text`) nằm gọn trong màn hình.
+- **Tối ưu độ mượt & độ nét kiểu ShareX (`v0.3.19`):**
+  - Lọc bỏ cửa sổ ẩn/hệ thống (`DWMWA_CLOAKED`) trong `list_capturable_windows()`, tải danh sách cửa sổ song song ở luồng nền khi chụp, rút ngắn độ trễ ẩn cửa sổ trước chụp (`80ms`) và giảm `uncloak_countdown = 2`.
+  - Dùng `TextureOptions::NEAREST` cho ảnh nền overlay 1:1 siêu nét, cache pixel kính lúp (`last_loupe_pixel`), co giãn HUD theo DPI từng màn hình, làm tròn pixel nguyên (`to_img_px`) và con trỏ chuột theo ngữ cảnh (`Grab`/`Grabbing`/resize).
+- **Sửa lỗi không tự động upload khi ứng dụng đang ẩn ở System Tray (`v0.3.21`):**
+  - Chuyển toàn bộ chuỗi **Upload FTP/SFTP → Copy Public URL → Mở trình duyệt (`open_after_upload`)** sang chạy trực tiếp trên luồng nền (`run_background_upload`, `open_url_in_os`) ngay sau khi lưu ảnh, không còn bị treo chờ vòng lặp UI `update()` khi cửa sổ đang ẩn.
+- **Kiểm toán an toàn & sửa lỗi vẽ chữ nhiều dòng (`v0.3.22`):**
+  - Loại bỏ toàn bộ 9 điểm `.unwrap()` có nguy cơ `panic!` trong `src/editor/mod.rs` và `src/tray/mod.rs` (đạt chuẩn `clippy::unwrap_used`, `clippy::expect_used`, `clippy::panic`, `clippy::todo` = 0 cảnh báo).
+  - Sửa lỗi xuống dòng (`\n`) trong `draw_bitmap_text` khiến các dòng chữ bị đè chồng lên nhau khi xuất ảnh; bổ sung kiểm tra `is_finite()` và kẹp biên ảnh cho `draw_filled_circle`, `draw_circle_outline`, `fill_triangle`.
+
 ## [0.3.17] - 2026-11-27
 ### Tính năng mới & Sửa lỗi trọng tâm
 - **Chụp phím tắt tức thì, không lộ cửa sổ & triệt tiêu 100% hiện tượng lóe trắng / chớp tắt trên Windows:**

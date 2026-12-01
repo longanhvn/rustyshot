@@ -148,11 +148,46 @@ pub fn capture_all_monitors_composite() -> Result<ScreenCaptureResult, String> {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn win32_is_window_cloaked(hwnd: u32) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *mut std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    const DWMWA_CLOAKED: u32 = 14;
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd as isize,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win32_is_window_cloaked(_hwnd: u32) -> bool {
+    false
+}
+
 pub fn list_capturable_windows() -> Result<Vec<WindowSummary>, String> {
     let windows = xcap::Window::all().map_err(|e| format!("Failed to list windows: {e}"))?;
     let mut out = Vec::new();
     for w in windows {
-        if w.is_minimized().unwrap_or(false) {
+        let Ok(id) = w.id() else {
+            continue;
+        };
+        if win32_is_window_cloaked(id) || w.is_minimized().unwrap_or(false) {
             continue;
         }
         let width = w.width().unwrap_or(0);
@@ -168,17 +203,15 @@ pub fn list_capturable_windows() -> Result<Vec<WindowSummary>, String> {
         if title.contains("RustyShot") {
             continue;
         }
-        if let Ok(id) = w.id() {
-            out.push(WindowSummary {
-                id,
-                title,
-                app_name,
-                x: w.x().unwrap_or(0),
-                y: w.y().unwrap_or(0),
-                width,
-                height,
-            });
-        }
+        out.push(WindowSummary {
+            id,
+            title,
+            app_name,
+            x: w.x().unwrap_or(0),
+            y: w.y().unwrap_or(0),
+            width,
+            height,
+        });
     }
     Ok(out)
 }

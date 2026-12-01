@@ -54,6 +54,7 @@ struct PreCapturedPayload {
     was_hidden: bool,
     was_minimized: bool,
     result: Result<ScreenCaptureResult, String>,
+    windows: Vec<WindowSummary>,
 }
 
 #[allow(dead_code)]
@@ -264,6 +265,34 @@ fn win32_get_window_state(_hwnd: isize) -> Option<SavedWindowState> {
 }
 
 #[cfg(target_os = "windows")]
+fn win32_get_raw_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe extern "system" {
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut Win32Rect) -> i32;
+    }
+    unsafe {
+        let mut rc = Win32Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rc) != 0 {
+            Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win32_get_raw_rect(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+#[cfg(target_os = "windows")]
 fn win32_set_window_bounds(hwnd: isize, x: i32, y: i32, width: i32, height: i32, topmost: bool) {
     if hwnd == 0 || width <= 0 || height <= 0 {
         return;
@@ -278,21 +307,34 @@ fn win32_set_window_bounds(hwnd: isize, x: i32, y: i32, width: i32, height: i32,
             cy: i32,
             u_flags: u32,
         ) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut Win32Rect) -> i32;
     }
     const HWND_TOPMOST: isize = -1;
     const HWND_NOTOPMOST: isize = -2;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     unsafe {
-        SetWindowPos(
-            hwnd,
-            if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST },
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-        );
+        SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
+        // When moving across mixed-DPI monitors (e.g. 150% <-> 100%), SetWindowPos
+        // synchronously triggers WM_DPICHANGED and winit's handler overrides the window
+        // size with a DPI-scaled rect. Re-applying once more (now that winit's
+        // scale_factor matches the new monitor) locks the exact physical pixel bounds.
+        let mut rc = Win32Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rc) != 0
+            && (rc.left != x
+                || rc.top != y
+                || (rc.right - rc.left) != width
+                || (rc.bottom - rc.top) != height)
+        {
+            SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
+        }
     }
 }
 
@@ -306,6 +348,88 @@ fn win32_set_window_bounds(
     _topmost: bool,
 ) {
 }
+
+#[cfg(target_os = "windows")]
+fn win32_clamp_window_to_work_area(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Win32Rect,
+        rc_work: Win32Rect,
+        dw_flags: u32,
+    }
+    unsafe extern "system" {
+        fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut Win32Rect) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon == 0 {
+            return;
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Win32Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            rc_work: Win32Rect { left: 0, top: 0, right: 0, bottom: 0 },
+            dw_flags: 0,
+        };
+        let mut rc = Win32Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetMonitorInfoW(hmon, &mut mi) == 0 || GetWindowRect(hwnd, &mut rc) == 0 {
+            return;
+        }
+        let work_w = (mi.rc_work.right - mi.rc_work.left).max(320);
+        let work_h = (mi.rc_work.bottom - mi.rc_work.top).max(240);
+        let cur_w = rc.right - rc.left;
+        let cur_h = rc.bottom - rc.top;
+        let new_w = cur_w.min(work_w);
+        let new_h = cur_h.min(work_h);
+        let mut new_x = rc.left;
+        let mut new_y = rc.top;
+        if new_x + new_w > mi.rc_work.right {
+            new_x = mi.rc_work.right - new_w;
+        }
+        if new_y + new_h > mi.rc_work.bottom {
+            new_y = mi.rc_work.bottom - new_h;
+        }
+        if new_x < mi.rc_work.left {
+            new_x = mi.rc_work.left;
+        }
+        if new_y < mi.rc_work.top {
+            new_y = mi.rc_work.top;
+        }
+        if new_w != cur_w || new_h != cur_h || new_x != rc.left || new_y != rc.top {
+            SetWindowPos(
+                hwnd,
+                0,
+                new_x,
+                new_y,
+                new_w,
+                new_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win32_clamp_window_to_work_area(_hwnd: isize) {}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_background_capture(
@@ -333,7 +457,7 @@ fn spawn_background_capture(
 
         let wait_ms = if hide_window_on_capture && !was_hidden && !was_minimized {
             win32_hide_window(hwnd);
-            140 + extra_delay_ms
+            80 + extra_delay_ms
         } else {
             extra_delay_ms
         };
@@ -343,6 +467,11 @@ fn spawn_background_capture(
 
         // Capture desktop while RustyShot is 100% cloaked/hidden
         let result = capture_all_monitors_composite();
+        let windows = if matches!(action, TrayAction::CaptureRegion | TrayAction::ColorPicker) {
+            list_capturable_windows().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         if let Ok(mut slot) = precaptured.lock() {
             *slot = Some(PreCapturedPayload {
@@ -350,6 +479,7 @@ fn spawn_background_capture(
                 was_hidden,
                 was_minimized,
                 result,
+                windows,
             });
         }
         capture_in_flight.store(false, Ordering::SeqCst);
@@ -448,6 +578,8 @@ pub struct RustyShotApp {
     hwnd: isize,
     win32_overlay_saved: Option<SavedWindowState>,
     pending_bounds: Option<(i32, i32, i32, i32, bool)>,
+    overlay_target_bounds: Option<(i32, i32, i32, i32)>,
+    last_native_pixels_per_point: f32,
     uncloak_countdown: u8,
     uncloak_focus: bool,
     window_hidden_in_tray: bool,
@@ -462,6 +594,7 @@ pub struct RustyShotApp {
     working_scale: f32,
     working_monitors: Vec<MonitorBounds>,
     loupe_texture: Option<TextureHandle>,
+    last_loupe_pixel: Option<(i32, i32)>,
 
     // Pinned floating screenshots
     pinned_shots: Vec<PinnedShot>,
@@ -643,6 +776,8 @@ impl RustyShotApp {
             hwnd,
             win32_overlay_saved: None,
             pending_bounds: None,
+            overlay_target_bounds: None,
+            last_native_pixels_per_point: cc.egui_ctx.native_pixels_per_point().unwrap_or(1.0),
             uncloak_countdown: 0,
             uncloak_focus: false,
             window_hidden_in_tray: false,
@@ -655,6 +790,7 @@ impl RustyShotApp {
             working_scale: 1.0,
             working_monitors: Vec::new(),
             loupe_texture: None,
+            last_loupe_pixel: None,
             pinned_shots: Vec::new(),
             next_pin_id: 1,
             active_recording: None,
@@ -706,10 +842,19 @@ impl RustyShotApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
-    fn rgba_to_texture(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
+    fn rgba_to_texture_with_options(
+        ctx: &egui::Context,
+        name: &str,
+        img: &RgbaImage,
+        options: TextureOptions,
+    ) -> TextureHandle {
         let size = [img.width() as usize, img.height() as usize];
         let color_img = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-        ctx.load_texture(name, color_img, TextureOptions::LINEAR)
+        ctx.load_texture(name, color_img, options)
+    }
+
+    fn rgba_to_texture(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
+        Self::rgba_to_texture_with_options(ctx, name, img, TextureOptions::LINEAR)
     }
 
     fn trigger_capture(&mut self, ctx: &egui::Context, action: TrayAction) {
@@ -798,7 +943,12 @@ impl RustyShotApp {
 
     fn execute_capture_now(&mut self, ctx: &egui::Context, action: TrayAction) {
         let res = capture_all_monitors_composite();
-        self.apply_captured_result(ctx, action, res);
+        let windows = if matches!(action, TrayAction::CaptureRegion | TrayAction::ColorPicker) {
+            list_capturable_windows().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        self.apply_captured_result(ctx, action, res, windows);
     }
 
     fn apply_captured_result(
@@ -806,16 +956,23 @@ impl RustyShotApp {
         ctx: &egui::Context,
         action: TrayAction,
         result: Result<ScreenCaptureResult, String>,
+        windows: Vec<WindowSummary>,
     ) {
         match action {
             TrayAction::CaptureRegion | TrayAction::ColorPicker => {
                 self.overlay_color_picker_only = action == TrayAction::ColorPicker;
-                self.window_list = list_capturable_windows().unwrap_or_default();
+                self.window_list = windows;
+                self.last_loupe_pixel = None;
                 match result {
                     Ok(cap) => {
                         let cap_w = cap.image.width() as i32;
                         let cap_h = cap.image.height() as i32;
-                        let tex = Self::rgba_to_texture(ctx, "rustyshot_overlay", &cap.image);
+                        let tex = Self::rgba_to_texture_with_options(
+                            ctx,
+                            "rustyshot_overlay",
+                            &cap.image,
+                            TextureOptions::NEAREST,
+                        );
                         self.working_origin = (cap.origin_x, cap.origin_y);
                         self.working_image = Some(cap.image);
                         self.working_texture = Some(tex);
@@ -842,7 +999,9 @@ impl RustyShotApp {
                             ));
                             self.pending_bounds =
                                 Some((cap.origin_x, cap.origin_y, cap_w, cap_h, true));
-                            self.uncloak_countdown = 3;
+                            self.overlay_target_bounds =
+                                Some((cap.origin_x, cap.origin_y, cap_w, cap_h));
+                            self.uncloak_countdown = 2;
                             self.uncloak_focus = true;
                             ctx.request_repaint();
                         } else {
@@ -934,15 +1093,27 @@ impl RustyShotApp {
                         return;
                     }
 
+                    let mon_lim = pctx
+                        .input(|i| i.viewport().monitor_size)
+                        .map(|ms| vec2((ms.x * 0.88).max(240.0), (ms.y * 0.88).max(180.0)))
+                        .unwrap_or_else(|| vec2(1200.0, 760.0));
+
                     // Scroll wheel zooms pinned window
                     let scroll_y = pctx.input(|i| i.raw_scroll_delta.y);
                     if scroll_y.abs() > 0.1 {
                         let old_z = f32::from_bits(zoom_bits.load(Ordering::Relaxed));
                         let new_z = (old_z + scroll_y * 0.002).clamp(0.3, 3.0);
                         zoom_bits.store(new_z.to_bits(), Ordering::Relaxed);
-                        let nw = (base_w * new_z).clamp(100.0, 1600.0);
-                        let nh = (base_h * new_z).clamp(70.0, 1100.0);
+                        let nw = (base_w * new_z).clamp(100.0, mon_lim.x);
+                        let nh = (base_h * new_z).clamp(70.0, mon_lim.y);
                         pctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(nw, nh)));
+                    }
+                    let cur_inner = pctx.screen_rect().size();
+                    if cur_inner.x > mon_lim.x + 2.0 || cur_inner.y > mon_lim.y + 2.0 {
+                        pctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                            cur_inner.x.min(mon_lim.x),
+                            cur_inner.y.min(mon_lim.y),
+                        )));
                     }
 
                     let opacity = f32::from_bits(opacity_bits.load(Ordering::Relaxed)).clamp(0.25, 1.0);
@@ -1032,6 +1203,7 @@ impl RustyShotApp {
     }
 
     fn exit_overlay_to_dashboard(&mut self, ctx: &egui::Context) {
+        self.overlay_target_bounds = None;
         if self.mode == AppMode::RegionOverlay {
             // Cloak immediately so resizing back from multi-monitor overlay never flashes white!
             win32_set_cloak(self.hwnd, true);
@@ -1062,6 +1234,7 @@ impl RustyShotApp {
     }
 
     fn open_in_editor(&mut self, ctx: &egui::Context, img: RgbaImage) {
+        self.overlay_target_bounds = None;
         win32_set_cloak(self.hwnd, true);
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -1118,11 +1291,38 @@ impl RustyShotApp {
                     let img_bg = img.clone();
                     let fmt = self.config.format;
                     let jq = self.config.jpeg_quality;
+                    let ftp_cfg = self.config.ftp.clone();
+                    let ctx_bg = ctx.clone();
                     let (tx, rx) = mpsc::channel();
                     self.save_rx = Some(rx);
+                    let upload_tx = if trigger_auto_upload && !ftp_cfg.host.trim().is_empty() {
+                        let (utx, urx) = mpsc::channel();
+                        self.upload_rx = Some(urx);
+                        let filename = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        self.upload_banner = Some(UploadBannerState::Uploading {
+                            filename,
+                            path: p.clone(),
+                        });
+                        Some(utx)
+                    } else {
+                        None
+                    };
                     std::thread::spawn(move || {
                         let res = save_image_to_file(&img_bg, &p, fmt, jq).map(|()| p);
-                        let _ = tx.send((res, trigger_auto_upload));
+                        let mut uploaded_in_bg = false;
+                        if let Ok(ref saved_file) = res
+                            && let Some(utx) = upload_tx
+                        {
+                            uploaded_in_bg = true;
+                            let up_res = run_background_upload(saved_file, &ftp_cfg);
+                            let _ = utx.send(up_res);
+                        }
+                        let _ = tx.send((res, trigger_auto_upload && !uploaded_in_bg));
+                        ctx_bg.request_repaint();
                     });
                 }
                 Err(e) => notes.push(format!("Save error: {e}")),
@@ -1217,14 +1417,7 @@ impl RustyShotApp {
         });
         self.set_toast(format!("Uploading {filename}..."));
         std::thread::spawn(move || {
-            let res = upload_file_to_ftp(&path, &ftp_cfg).map(|up| {
-                let msg = if let Some(ref url) = up.public_url {
-                    format!("Uploaded! URL: {url}")
-                } else {
-                    format!("Uploaded to server: {}", up.remote_path)
-                };
-                (msg, up.public_url, Some(path))
-            });
+            let res = run_background_upload(&path, &ftp_cfg);
             let _ = tx.send(res);
         });
     }
@@ -1252,23 +1445,37 @@ impl RustyShotApp {
             return;
         };
         if let Some([rx, ry, rw, rh]) = self.recording_region {
-            let scale = if self.working_scale > 1.01 {
-                self.working_scale
-            } else {
-                ctx.pixels_per_point().max(1.0)
-            };
-            let lx = (self.working_origin.0 as f32 + rx as f32) / scale;
-            let ly = (self.working_origin.1 as f32 + ry as f32) / scale;
-            let lw = (rw as f32 / scale).max(20.0);
-            let lh = (rh as f32 / scale).max(20.0);
-            let t = 3.0_f32;
-            let edges = [
-                ("rustyshot_rec_edge_top", lx - t, ly - t, lw + t * 2.0, t),
-                ("rustyshot_rec_edge_bottom", lx - t, ly + lh, lw + t * 2.0, t),
-                ("rustyshot_rec_edge_left", lx - t, ly, t, lh),
-                ("rustyshot_rec_edge_right", lx + lw, ly, t, lh),
+            let px = self.working_origin.0 as f32 + rx as f32;
+            let py = self.working_origin.1 as f32 + ry as f32;
+            let pw = (rw as f32).max(20.0);
+            let ph = (rh as f32).max(20.0);
+            let parent_scale = ctx.pixels_per_point().max(1.0);
+            let mon_scale = self
+                .working_monitors
+                .iter()
+                .find(|m| {
+                    let cx = rx as f32 + rw as f32 * 0.5;
+                    let cy = ry as f32 + rh as f32 * 0.5;
+                    let mx0 = m.img_x as f32;
+                    let my0 = m.img_y as f32;
+                    cx >= mx0 && cx <= mx0 + m.width as f32 && cy >= my0 && cy <= my0 + m.height as f32
+                })
+                .map(|m| m.scale_factor.max(1.0))
+                .unwrap_or_else(|| {
+                    if self.working_scale > 1.01 {
+                        self.working_scale
+                    } else {
+                        parent_scale
+                    }
+                });
+            let t_phys = 3.0_f32 * mon_scale;
+            let edges_phys = [
+                ("rustyshot_rec_edge_top", px - t_phys, py - t_phys, pw + t_phys * 2.0, t_phys),
+                ("rustyshot_rec_edge_bottom", px - t_phys, py + ph, pw + t_phys * 2.0, t_phys),
+                ("rustyshot_rec_edge_left", px - t_phys, py, t_phys, ph),
+                ("rustyshot_rec_edge_right", px + pw, py, t_phys, ph),
             ];
-            for (name, ex, ey, ew, eh) in edges {
+            for (name, pex, pey, pew, peh) in edges_phys {
                 let edge_id = ViewportId::from_hash_of(name);
                 ctx.show_viewport_deferred(
                     edge_id,
@@ -1277,9 +1484,20 @@ impl RustyShotApp {
                         .with_decorations(false)
                         .with_always_on_top()
                         .with_mouse_passthrough(true)
-                        .with_position([ex, ey])
-                        .with_inner_size([ew.max(1.0), eh.max(1.0)]),
+                        .with_position([pex / mon_scale, pey / mon_scale])
+                        .with_inner_size([(pew / mon_scale).max(1.0), (peh / mon_scale).max(1.0)]),
                     move |fctx, _class| {
+                        // Use each child viewport's actual monitor DPI (fctx.pixels_per_point())
+                        // so mixed-DPI monitors (e.g. 150% + 100%) never shift or scale the border.
+                        let fppp = fctx.pixels_per_point().max(1.0);
+                        fctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
+                            pex / fppp,
+                            pey / fppp,
+                        )));
+                        fctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                            (pew / fppp).max(1.0),
+                            (peh / fppp).max(1.0),
+                        )));
                         egui::CentralPanel::default()
                             .frame(egui::Frame::none().fill(Color32::from_rgb(239, 68, 68)))
                             .show(fctx, |_ui| {});
@@ -2222,6 +2440,8 @@ impl RustyShotApp {
             egui::Window::new("🪟 Select Window to Capture")
                 .open(&mut open)
                 .collapsible(false)
+                .constrain_to(ctx.screen_rect())
+                .max_size((ctx.screen_rect().size() - vec2(16.0, 16.0)).max(vec2(280.0, 220.0)))
                 .default_size(vec2(460.0, 340.0))
                 .show(ctx, |ui| {
                     if ui.button("🔄 Refresh Window List").clicked() {
@@ -2515,15 +2735,19 @@ impl RustyShotApp {
                         ((p.y - origin.y) / zoom_y).clamp(0.0, img_h),
                     )
                 };
+                let to_img_px = |p: Pos2| -> Pos2 {
+                    let ip = to_img(p);
+                    pos2(ip.x.round(), ip.y.round())
+                };
                 let to_scr = |r: Rect| -> Rect {
                     Rect::from_min_max(
                         pos2(origin.x + r.min.x * zoom_x, origin.y + r.min.y * zoom_y),
                         pos2(origin.x + r.max.x * zoom_x, origin.y + r.max.y * zoom_y),
                     )
                 };
-                // Resolve screen-space rect of the monitor containing a given image point
-                let monitor_scr_rect = |img_pt: Option<Pos2>| -> Rect {
-                    let found = img_pt
+                let overlay_ppp = ctx.pixels_per_point().max(1.0);
+                let monitor_for_img_pt = |img_pt: Option<Pos2>| -> Option<&MonitorBounds> {
+                    img_pt
                         .and_then(|pt| {
                             self.working_monitors.iter().find(|m| {
                                 let mx0 = m.img_x as f32;
@@ -2534,8 +2758,16 @@ impl RustyShotApp {
                             })
                         })
                         .or_else(|| self.working_monitors.iter().find(|m| m.is_primary))
-                        .or_else(|| self.working_monitors.first());
-                    if let Some(m) = found {
+                        .or_else(|| self.working_monitors.first())
+                };
+                let hud_scale_for_img_pt = |img_pt: Option<Pos2>| -> f32 {
+                    monitor_for_img_pt(img_pt)
+                        .map(|m| (m.scale_factor.max(1.0) / overlay_ppp).clamp(0.5, 2.0))
+                        .unwrap_or(1.0)
+                };
+                // Resolve screen-space rect of the monitor containing a given image point
+                let monitor_scr_rect = |img_pt: Option<Pos2>| -> Rect {
+                    if let Some(m) = monitor_for_img_pt(img_pt) {
                         to_scr(Rect::from_min_size(
                             pos2(m.img_x as f32, m.img_y as f32),
                             vec2(m.width as f32, m.height as f32),
@@ -2638,12 +2870,13 @@ impl RustyShotApp {
                 let shift_held = ctx.input(|i| i.modifiers.shift);
                 if !self.overlay_color_picker_only && let Some(pos) = resp.interact_pointer_pos() {
                     let img_pt = to_img(pos);
+                    let img_px = to_img_px(pos);
                     if resp.drag_started() {
                         if let Some(sel) = self.selection_rect {
                             let scr_sel = to_scr(sel);
                             if let Some(handle) = hit_test_resize_handle(scr_sel, pos) {
                                 self.drag_action = DragAction::ResizingSelection(handle);
-                                self.drag_anchor = img_pt;
+                                self.drag_anchor = img_px;
                                 self.drag_orig_rect = Some(sel);
                             } else if scr_sel.contains(pos) && self.active_tool != ToolKind::Select {
                                 self.drag_action = DragAction::DrawingAnnotation;
@@ -2674,22 +2907,22 @@ impl RustyShotApp {
                                 }
                             } else if scr_sel.contains(pos) {
                                 self.drag_action = DragAction::MovingSelection;
-                                self.drag_anchor = img_pt;
+                                self.drag_anchor = img_px;
                                 self.drag_orig_rect = Some(sel);
                             } else {
                                 self.drag_action = DragAction::CreatingSelection;
-                                self.drag_anchor = img_pt;
-                                self.selection_rect = Some(Rect::from_two_pos(img_pt, img_pt));
+                                self.drag_anchor = img_px;
+                                self.selection_rect = Some(Rect::from_two_pos(img_px, img_px));
                             }
                         } else {
                             self.drag_action = DragAction::CreatingSelection;
-                            self.drag_anchor = img_pt;
-                            self.selection_rect = Some(Rect::from_two_pos(img_pt, img_pt));
+                            self.drag_anchor = img_px;
+                            self.selection_rect = Some(Rect::from_two_pos(img_px, img_px));
                         }
                     } else if resp.dragged() {
                         match self.drag_action {
                             DragAction::CreatingSelection => {
-                                let mut end_pt = img_pt;
+                                let mut end_pt = img_px;
                                 if shift_held {
                                     let dx = end_pt.x - self.drag_anchor.x;
                                     let dy = end_pt.y - self.drag_anchor.y;
@@ -2703,7 +2936,7 @@ impl RustyShotApp {
                             }
                             DragAction::MovingSelection => {
                                 if let Some(orig) = self.drag_orig_rect {
-                                    let delta = img_pt - self.drag_anchor;
+                                    let delta = img_px - self.drag_anchor;
                                     let mut moved = orig.translate(delta);
                                     let dx = if moved.min.x < 0.0 {
                                         -moved.min.x
@@ -2720,13 +2953,19 @@ impl RustyShotApp {
                                         0.0
                                     };
                                     moved = moved.translate(vec2(dx, dy));
-                                    self.selection_rect = Some(moved);
+                                    self.selection_rect = Some(Rect::from_min_max(
+                                        pos2(moved.min.x.round(), moved.min.y.round()),
+                                        pos2(moved.max.x.round(), moved.max.y.round()),
+                                    ));
                                 }
                             }
                             DragAction::ResizingSelection(handle) => {
                                 if let Some(orig) = self.drag_orig_rect {
-                                    self.selection_rect =
-                                        Some(apply_resize_handle(orig, handle, img_pt, img_w, img_h));
+                                    let r = apply_resize_handle(orig, handle, img_px, img_w, img_h);
+                                    self.selection_rect = Some(Rect::from_min_max(
+                                        pos2(r.min.x.round(), r.min.y.round()),
+                                        pos2(r.max.x.round(), r.max.y.round()),
+                                    ));
                                 }
                             }
                             DragAction::DrawingAnnotation => {
@@ -2769,12 +3008,28 @@ impl RustyShotApp {
                     self.drag_action = DragAction::None;
                 }
 
-                // Update cursor icon when hovering resize handles
-                if let (Some(sel), Some(hover)) =
-                    (self.selection_rect, ctx.input(|i| i.pointer.hover_pos()))
-                    && let Some(handle) = hit_test_resize_handle(to_scr(sel), hover)
-                {
-                    ctx.set_cursor_icon(handle_cursor_icon(handle));
+                // Update cursor icon smoothly (Crosshair when selecting, Grab/Move inside box, Resize arrows on handles)
+                if let Some(hover) = ctx.input(|i| i.pointer.hover_pos()) {
+                    if let DragAction::ResizingSelection(handle) = self.drag_action {
+                        ctx.set_cursor_icon(handle_cursor_icon(handle));
+                    } else if self.drag_action == DragAction::MovingSelection {
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
+                    } else if let Some(sel) = self.selection_rect {
+                        let scr_sel = to_scr(sel);
+                        if let Some(handle) = hit_test_resize_handle(scr_sel, hover) {
+                            ctx.set_cursor_icon(handle_cursor_icon(handle));
+                        } else if scr_sel.contains(hover) {
+                            if self.active_tool == ToolKind::Select {
+                                ctx.set_cursor_icon(CursorIcon::Grab);
+                            } else {
+                                ctx.set_cursor_icon(CursorIcon::Crosshair);
+                            }
+                        } else {
+                            ctx.set_cursor_icon(CursorIcon::Crosshair);
+                        }
+                    } else {
+                        ctx.set_cursor_icon(CursorIcon::Crosshair);
+                    }
                 }
 
                 // Draw dimmed scrim outside selection
@@ -2801,18 +3056,22 @@ impl RustyShotApp {
                         painter.rect_stroke(hr, Rounding::same(1.5), Stroke::new(1.0, Color32::from_rgb(14, 165, 233)));
                     }
 
+                    let dim_hs = hud_scale_for_img_pt(Some(sel.min));
                     let dim_text = format!("{} × {} px", sel.width().round() as u32, sel.height().round() as u32);
-                    let badge_pos = pos2(s.min.x, (s.min.y - 22.0).max(4.0));
-                    let badge_rect = Rect::from_min_size(badge_pos, vec2(96.0, 18.0));
-                    painter.rect_filled(badge_rect, Rounding::same(4.0), Color32::from_rgb(15, 23, 42));
+                    let badge_w = 96.0 * dim_hs;
+                    let badge_h = 18.0 * dim_hs;
+                    let badge_pos = pos2(s.min.x, (s.min.y - (badge_h + 4.0)).max(4.0));
+                    let badge_rect = Rect::from_min_size(badge_pos, vec2(badge_w, badge_h));
+                    painter.rect_filled(badge_rect, Rounding::same(4.0 * dim_hs), Color32::from_rgb(15, 23, 42));
                     painter.text(
                         badge_rect.center(),
                         Align2::CENTER_CENTER,
                         dim_text,
-                        FontId::monospace(10.5),
+                        FontId::monospace(10.5 * dim_hs),
                         Color32::from_rgb(56, 189, 248),
                     );
                 } else if let Some((wr, ref wtitle)) = hovered_win_rect {
+                    let win_hs = hud_scale_for_img_pt(Some(wr.min));
                     let s = to_scr(wr);
                     painter.rect_filled(Rect::from_min_max(screen_rect.min, pos2(screen_rect.max.x, s.min.y)), 0.0, scrim);
                     painter.rect_filled(Rect::from_min_max(pos2(screen_rect.min.x, s.max.y), screen_rect.max), 0.0, scrim);
@@ -2820,37 +3079,38 @@ impl RustyShotApp {
                     painter.rect_filled(Rect::from_min_max(pos2(s.max.x, s.min.y), pos2(screen_rect.max.x, s.max.y)), 0.0, scrim);
                     painter.rect_stroke(s, Rounding::ZERO, Stroke::new(2.0, Color32::from_rgb(34, 197, 94)));
                     let label = format!("Click to snap: {wtitle} ({}×{})", wr.width().round() as u32, wr.height().round() as u32);
-                    let badge_rect = Rect::from_min_size(pos2(s.min.x, (s.min.y - 22.0).max(4.0)), vec2(260.0, 18.0));
-                    painter.rect_filled(badge_rect, Rounding::same(4.0), Color32::from_rgb(15, 23, 42));
+                    let badge_h = 18.0 * win_hs;
+                    let badge_rect = Rect::from_min_size(pos2(s.min.x, (s.min.y - (badge_h + 4.0)).max(4.0)), vec2(260.0 * win_hs, badge_h));
+                    painter.rect_filled(badge_rect, Rounding::same(4.0 * win_hs), Color32::from_rgb(15, 23, 42));
                     painter.text(
                         badge_rect.center(),
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(10.5),
+                        FontId::proportional(10.5 * win_hs),
                         Color32::from_rgb(34, 197, 94),
                     );
                 } else if self.overlay_color_picker_only {
-                    let active_mon = monitor_scr_rect(
-                        ctx.input(|i| i.pointer.hover_pos()).map(&to_img),
-                    );
+                    let hover_img = ctx.input(|i| i.pointer.hover_pos()).map(&to_img);
+                    let active_mon = monitor_scr_rect(hover_img);
+                    let hs = hud_scale_for_img_pt(hover_img);
                     painter.rect_filled(screen_rect, 0.0, Color32::from_black_alpha(60));
                     painter.text(
-                        pos2(active_mon.center().x, active_mon.min.y + 36.0),
+                        pos2(active_mon.center().x, active_mon.min.y + 36.0 * hs),
                         Align2::CENTER_CENTER,
                         "🎨 Color Picker: Click any pixel to copy HEX  ·  Esc: Cancel",
-                        FontId::proportional(14.0),
+                        FontId::proportional(14.0 * hs),
                         Color32::WHITE,
                     );
                 } else {
-                    let active_mon = monitor_scr_rect(
-                        ctx.input(|i| i.pointer.hover_pos()).map(&to_img),
-                    );
+                    let hover_img = ctx.input(|i| i.pointer.hover_pos()).map(&to_img);
+                    let active_mon = monitor_scr_rect(hover_img);
+                    let hs = hud_scale_for_img_pt(hover_img);
                     painter.rect_filled(screen_rect, 0.0, scrim);
                     painter.text(
-                        pos2(active_mon.center().x, active_mon.min.y + 36.0),
+                        pos2(active_mon.center().x, active_mon.min.y + 36.0 * hs),
                         Align2::CENTER_CENTER,
                         "Drag to select (Shift: 1:1 square)  ·  Click window to snap  ·  Arrows: 1px nudge  ·  Esc: Cancel",
-                        FontId::proportional(13.5),
+                        FontId::proportional(13.5 * hs),
                         Color32::WHITE,
                     );
                 }
@@ -2881,76 +3141,91 @@ impl RustyShotApp {
                         let _ = copy_text_to_clipboard(&hex);
                     }
 
-                    // Build 11x11 pixel patch around cursor
-                    const RAD: i32 = 5;
-                    const GRID: usize = 11;
-                    let mut pixels = Vec::with_capacity(GRID * GRID);
-                    for dy in -RAD..=RAD {
-                        for dx in -RAD..=RAD {
-                            let sx = (px + dx).clamp(0, raw_img.width().saturating_sub(1) as i32) as u32;
-                            let sy = (py + dy).clamp(0, raw_img.height().saturating_sub(1) as i32) as u32;
-                            let p = raw_img.get_pixel(sx, sy).0;
-                            pixels.push(Color32::from_rgb(p[0], p[1], p[2]));
+                    // Only rebuild & upload 11x11 loupe texture when cursor moves to a new image pixel
+                    if self.last_loupe_pixel != Some((px, py)) || self.loupe_texture.is_none() {
+                        const RAD: i32 = 5;
+                        const GRID: usize = 11;
+                        let mut pixels = Vec::with_capacity(GRID * GRID);
+                        for dy in -RAD..=RAD {
+                            for dx in -RAD..=RAD {
+                                let sx = (px + dx).clamp(0, raw_img.width().saturating_sub(1) as i32) as u32;
+                                let sy = (py + dy).clamp(0, raw_img.height().saturating_sub(1) as i32) as u32;
+                                let p = raw_img.get_pixel(sx, sy).0;
+                                pixels.push(Color32::from_rgb(p[0], p[1], p[2]));
+                            }
                         }
+                        let cimg = ColorImage { size: [GRID, GRID], pixels };
+                        match self.loupe_texture {
+                            Some(ref mut ltex) => ltex.set(cimg, TextureOptions::NEAREST),
+                            None => {
+                                self.loupe_texture = Some(ctx.load_texture(
+                                    "loupe_tex",
+                                    cimg,
+                                    TextureOptions::NEAREST,
+                                ));
+                            }
+                        }
+                        self.last_loupe_pixel = Some((px, py));
                     }
-                    let cimg = ColorImage { size: [GRID, GRID], pixels };
-                    let ltex = self.loupe_texture.get_or_insert_with(|| {
-                        ctx.load_texture("loupe_tex", cimg.clone(), TextureOptions::NEAREST)
-                    });
-                    ltex.set(cimg, TextureOptions::NEAREST);
+                    let ltex_id = self.loupe_texture.as_ref().map(|t| t.id());
 
-                    let loupe_w = 132.0;
-                    let loupe_h = 136.0;
+                    let hs = hud_scale_for_img_pt(Some(ip));
+                    let loupe_w = 132.0 * hs;
+                    let loupe_h = 136.0 * hs;
+                    let offset_xy = 18.0 * hs;
+                    let pad = 8.0 * hs;
                     let mon_rect = monitor_scr_rect(Some(ip));
-                    let loupe_x = if hover.x + 18.0 + loupe_w + 8.0 <= mon_rect.max.x {
-                        hover.x + 18.0
+                    let loupe_x = if hover.x + offset_xy + loupe_w + pad <= mon_rect.max.x {
+                        hover.x + offset_xy
                     } else {
-                        (hover.x - loupe_w - 18.0).max(mon_rect.min.x + 8.0)
+                        (hover.x - loupe_w - offset_xy).max(mon_rect.min.x + pad)
                     };
-                    let loupe_y = if hover.y + 18.0 + loupe_h + 8.0 <= mon_rect.max.y {
-                        hover.y + 18.0
+                    let loupe_y = if hover.y + offset_xy + loupe_h + pad <= mon_rect.max.y {
+                        hover.y + offset_xy
                     } else {
-                        (hover.y - loupe_h - 18.0).max(mon_rect.min.y + 8.0)
+                        (hover.y - loupe_h - offset_xy).max(mon_rect.min.y + pad)
                     };
                     let loupe_pos = pos2(loupe_x, loupe_y);
                     let loupe_rect = Rect::from_min_size(loupe_pos, vec2(loupe_w, loupe_h));
                     painter.rect(
                         loupe_rect,
-                        Rounding::same(6.0),
+                        Rounding::same(6.0 * hs),
                         Color32::from_rgb(15, 23, 42),
                         Stroke::new(1.0, Color32::from_rgb(56, 189, 248)),
                     );
 
-                    let grid_rect = Rect::from_min_size(loupe_pos + vec2(11.0, 8.0), vec2(88.0, 88.0));
-                    painter.image(
-                        ltex.id(),
-                        grid_rect,
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    let grid_rect = Rect::from_min_size(loupe_pos + vec2(11.0 * hs, 8.0 * hs), vec2(88.0 * hs, 88.0 * hs));
+                    if let Some(tid) = ltex_id {
+                        painter.image(
+                            tid,
+                            grid_rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
                     // Center pixel crosshair
-                    let cell = 88.0 / 11.0;
+                    let cell = (88.0 * hs) / 11.0;
                     let center_cell = Rect::from_center_size(grid_rect.center(), vec2(cell, cell));
                     painter.rect_stroke(center_cell, Rounding::ZERO, Stroke::new(1.2, Color32::from_rgb(56, 189, 248)));
 
                     // Color swatch + coords + HEX
                     painter.rect_filled(
-                        Rect::from_min_size(loupe_pos + vec2(105.0, 8.0), vec2(18.0, 88.0)),
-                        Rounding::same(3.0),
+                        Rect::from_min_size(loupe_pos + vec2(105.0 * hs, 8.0 * hs), vec2(18.0 * hs, 88.0 * hs)),
+                        Rounding::same(3.0 * hs),
                         Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
                     );
                     painter.text(
-                        loupe_pos + vec2(10.0, 106.0),
+                        loupe_pos + vec2(10.0 * hs, 106.0 * hs),
                         Align2::LEFT_CENTER,
                         format!("XY: {px}, {py}"),
-                        FontId::monospace(10.0),
+                        FontId::monospace(10.0 * hs),
                         Color32::from_rgb(148, 163, 184),
                     );
                     painter.text(
-                        loupe_pos + vec2(10.0, 122.0),
+                        loupe_pos + vec2(10.0 * hs, 122.0 * hs),
                         Align2::LEFT_CENTER,
                         format!("{hex} (C: Copy)"),
-                        FontId::monospace(10.5),
+                        FontId::monospace(10.5 * hs),
                         Color32::WHITE,
                     );
                 }
@@ -3027,7 +3302,8 @@ impl RustyShotApp {
                     sel_s.min.y - 58.0
                 } else {
                     mon_r.min.y + 18.0
-                };
+                }
+                .clamp(mon_r.min.y + 8.0, (mon_r.max.y - 60.0).max(mon_r.min.y + 8.0));
                 (pos2(mon_r.center().x, tb_y), Align2::CENTER_TOP)
             } else {
                 (pos2(full_scr.center().x, full_scr.min.y + 18.0), Align2::CENTER_TOP)
@@ -3157,6 +3433,7 @@ impl RustyShotApp {
             egui::Window::new("Add Text")
                 .collapsible(false)
                 .resizable(false)
+                .constrain_to(ctx.screen_rect())
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let resp = ui.text_edit_singleline(&mut self.pending_text_buf);
@@ -3463,6 +3740,7 @@ impl RustyShotApp {
             egui::Window::new("Add Text")
                 .collapsible(false)
                 .resizable(false)
+                .constrain_to(ctx.screen_rect())
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let resp = ui.text_edit_singleline(&mut self.pending_text_buf);
@@ -3581,6 +3859,31 @@ impl eframe::App for RustyShotApp {
             win32_set_window_bounds(self.hwnd, bx, by, bw, bh, topmost);
         }
 
+        // Detect monitor DPI changes when dragging Dashboard/Editor across 150% <-> 100% monitors
+        let native_ppp = ctx
+            .native_pixels_per_point()
+            .unwrap_or(self.last_native_pixels_per_point);
+        if (native_ppp - self.last_native_pixels_per_point).abs() > 0.01 {
+            self.last_native_pixels_per_point = native_ppp;
+            if self.mode != AppMode::RegionOverlay && cfg!(target_os = "windows") && self.hwnd != 0 {
+                win32_clamp_window_to_work_area(self.hwnd);
+            }
+            ctx.request_repaint();
+        }
+
+        // Guard against late WM_DPICHANGED / winit decoration-change resizes during RegionOverlay
+        // on mixed-DPI multi-monitor setups (e.g. 150% primary + 100% secondary).
+        if self.mode == AppMode::RegionOverlay
+            && cfg!(target_os = "windows")
+            && self.hwnd != 0
+            && let Some((ox, oy, ow, oh)) = self.overlay_target_bounds
+            && let Some((rx, ry, rw, rh)) = win32_get_raw_rect(self.hwnd)
+            && (rx != ox || ry != oy || rw != ow || rh != oh)
+        {
+            win32_set_window_bounds(self.hwnd, ox, oy, ow, oh, true);
+            ctx.request_repaint();
+        }
+
         // Sync shared flags for background hotkey thread
         self.hide_on_capture_flag
             .store(self.config.hide_window_on_capture, Ordering::Relaxed);
@@ -3598,7 +3901,7 @@ impl eframe::App for RustyShotApp {
         if let Some(payload) = ready_capture {
             self.was_hidden_before_capture = payload.was_hidden;
             self.was_minimized_before_capture = payload.was_minimized;
-            self.apply_captured_result(ctx, payload.action, payload.result);
+            self.apply_captured_result(ctx, payload.action, payload.result, payload.windows);
         }
 
         // Poll background tray, hotkey & single-instance actions
@@ -3693,25 +3996,17 @@ impl eframe::App for RustyShotApp {
         {
             self.upload_rx = None;
             match res {
-                Ok((mut msg, maybe_url, maybe_path)) => {
-                    if let Some(ref url) = maybe_url {
-                        match copy_text_to_clipboard(url) {
-                            Ok(()) => msg = format!("Uploaded! URL copied: {url}"),
-                            Err(e) => msg = format!("Uploaded ({url}) · Clipboard error: {e}"),
-                        }
-                        if let Some(ref p) = maybe_path
-                            && let Some(rec) = self
-                                .config
-                                .recent_captures
-                                .iter_mut()
-                                .find(|r| r.file_path.as_ref() == Some(p))
-                        {
-                            rec.uploaded_url = Some(url.clone());
-                            let _ = self.storage.save_config(&self.config);
-                        }
-                        if self.config.ftp.open_after_upload {
-                            ctx.open_url(egui::OpenUrl::new_tab(url));
-                        }
+                Ok((msg, maybe_url, maybe_path)) => {
+                    if let Some(ref url) = maybe_url
+                        && let Some(ref p) = maybe_path
+                        && let Some(rec) = self
+                            .config
+                            .recent_captures
+                            .iter_mut()
+                            .find(|r| r.file_path.as_ref() == Some(p))
+                    {
+                        rec.uploaded_url = Some(url.clone());
+                        let _ = self.storage.save_config(&self.config);
                     }
                     if maybe_path.is_some() {
                         self.upload_banner = Some(UploadBannerState::Success {
@@ -3915,6 +4210,49 @@ fn open_folder_in_os(path: &std::path::Path) {
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
+}
+
+fn open_url_in_os(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn run_background_upload(
+    path: &std::path::Path,
+    ftp_cfg: &crate::storage::FtpConfig,
+) -> UploadRxPayload {
+    upload_file_to_ftp(path, ftp_cfg).map(|up| {
+        let mut msg = if let Some(ref url) = up.public_url {
+            format!("Uploaded! URL: {url}")
+        } else {
+            format!("Uploaded to server: {}", up.remote_path)
+        };
+        if let Some(ref url) = up.public_url {
+            match copy_text_to_clipboard(url) {
+                Ok(()) => msg = format!("Uploaded! URL copied: {url}"),
+                Err(e) => msg = format!("Uploaded ({url}) · Clipboard error: {e}"),
+            }
+            if ftp_cfg.open_after_upload {
+                open_url_in_os(url);
+            }
+        }
+        (msg, up.public_url, Some(path.to_path_buf()))
+    })
 }
 
 fn resize_handle_positions(r: Rect) -> [(ResizeHandle, Pos2); 8] {

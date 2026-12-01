@@ -159,24 +159,30 @@ pub fn paint_annotations_egui(
                 }
             }
             ToolKind::Arrow => {
-                if item.points.len() >= 2 {
+                if item.points.len() >= 2
+                    && let Some(&last) = item.points.last()
+                {
                     let a = to_screen(item.points[0]);
-                    let b = to_screen(*item.points.last().unwrap());
+                    let b = to_screen(last);
                     draw_arrow_egui(painter, a, b, sw, col);
                 }
             }
             ToolKind::Rect => {
-                if item.points.len() >= 2 {
+                if item.points.len() >= 2
+                    && let Some(&last) = item.points.last()
+                {
                     let a = to_screen(item.points[0]);
-                    let b = to_screen(*item.points.last().unwrap());
+                    let b = to_screen(last);
                     let rect = Rect::from_two_pos(a, b);
                     painter.rect_stroke(rect, Rounding::same(2.0), Stroke::new(sw, col));
                 }
             }
             ToolKind::Ellipse => {
-                if item.points.len() >= 2 {
+                if item.points.len() >= 2
+                    && let Some(&last) = item.points.last()
+                {
                     let a = to_screen(item.points[0]);
-                    let b = to_screen(*item.points.last().unwrap());
+                    let b = to_screen(last);
                     let rect = Rect::from_two_pos(a, b);
                     painter.add(egui::Shape::ellipse_stroke(
                         rect.center(),
@@ -224,9 +230,11 @@ pub fn paint_annotations_egui(
                 }
             }
             ToolKind::Pixelate | ToolKind::Blur => {
-                if item.points.len() >= 2 {
+                if item.points.len() >= 2
+                    && let Some(&last) = item.points.last()
+                {
                     let a = to_screen(item.points[0]);
-                    let b = to_screen(*item.points.last().unwrap());
+                    let b = to_screen(last);
                     let rect = Rect::from_two_pos(a, b);
                     let fill = if item.kind == ToolKind::Pixelate {
                         Color32::from_rgba_unmultiplied(15, 23, 42, 110)
@@ -291,8 +299,10 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
         if item.points.len() < 2 {
             continue;
         }
+        let Some(&p1) = item.points.last() else {
+            continue;
+        };
         let p0 = item.points[0];
-        let p1 = *item.points.last().unwrap();
         let min_x = p0[0].min(p1[0]).max(0.0) as u32;
         let min_y = p0[1].min(p1[1]).max(0.0) as u32;
         let max_x = p0[0].max(p1[0]).max(0.0) as u32;
@@ -332,17 +342,19 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
                 }
             }
             ToolKind::Arrow => {
-                if item.points.len() >= 2 {
+                if item.points.len() >= 2
+                    && let Some(&b) = item.points.last()
+                {
                     let a = item.points[0];
-                    let b = *item.points.last().unwrap();
                     draw_thick_line(&mut out, a, b, radius, col);
                     draw_arrow_head_img(&mut out, a, b, item.stroke_width, col);
                 }
             }
             ToolKind::Rect => {
-                if item.points.len() >= 2 {
+                if item.points.len() >= 2
+                    && let Some(&b) = item.points.last()
+                {
                     let a = item.points[0];
-                    let b = *item.points.last().unwrap();
                     let x0 = a[0].min(b[0]);
                     let y0 = a[1].min(b[1]);
                     let x1 = a[0].max(b[0]);
@@ -354,9 +366,10 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
                 }
             }
             ToolKind::Ellipse => {
-                if item.points.len() >= 2 {
+                if item.points.len() >= 2
+                    && let Some(&b) = item.points.last()
+                {
                     let a = item.points[0];
-                    let b = *item.points.last().unwrap();
                     let cx = (a[0] + b[0]) * 0.5;
                     let cy = (a[1] + b[1]) * 0.5;
                     let rx = (a[0] - b[0]).abs() * 0.5;
@@ -432,10 +445,15 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
 }
 
 fn draw_filled_circle(img: &mut RgbaImage, cx: f32, cy: f32, r: f32, col: Rgba<u8>) {
-    let min_x = (cx - r - 1.0).floor() as i32;
-    let max_x = (cx + r + 1.0).ceil() as i32;
-    let min_y = (cy - r - 1.0).floor() as i32;
-    let max_y = (cy + r + 1.0).ceil() as i32;
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 0 || h <= 0 || !cx.is_finite() || !cy.is_finite() || !r.is_finite() {
+        return;
+    }
+    let min_x = ((cx - r - 1.0).floor() as i32).max(0);
+    let max_x = ((cx + r + 1.0).ceil() as i32).min(w - 1);
+    let min_y = ((cy - r - 1.0).floor() as i32).max(0);
+    let max_y = ((cy + r + 1.0).ceil() as i32).min(h - 1);
     let r2 = r * r;
     for py in min_y..=max_y {
         for px in min_x..=max_x {
@@ -456,10 +474,15 @@ fn draw_circle_outline(
     thickness: f32,
     col: Rgba<u8>,
 ) {
-    let min_x = (cx - r - thickness - 1.0).floor() as i32;
-    let max_x = (cx + r + thickness + 1.0).ceil() as i32;
-    let min_y = (cy - r - thickness - 1.0).floor() as i32;
-    let max_y = (cy + r + thickness + 1.0).ceil() as i32;
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 0 || h <= 0 || !cx.is_finite() || !cy.is_finite() || !r.is_finite() {
+        return;
+    }
+    let min_x = ((cx - r - thickness - 1.0).floor() as i32).max(0);
+    let max_x = ((cx + r + thickness + 1.0).ceil() as i32).min(w - 1);
+    let min_y = ((cy - r - thickness - 1.0).floor() as i32).max(0);
+    let max_y = ((cy + r + thickness + 1.0).ceil() as i32).min(h - 1);
     let inner = (r - thickness * 0.5).max(0.0);
     let outer = r + thickness * 0.5;
     for py in min_y..=max_y {
@@ -510,10 +533,15 @@ fn draw_arrow_head_img(img: &mut RgbaImage, a: [f32; 2], b: [f32; 2], width: f32
 }
 
 fn fill_triangle(img: &mut RgbaImage, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], col: Rgba<u8>) {
-    let min_x = p0[0].min(p1[0]).min(p2[0]).floor() as i32;
-    let max_x = p0[0].max(p1[0]).max(p2[0]).ceil() as i32;
-    let min_y = p0[1].min(p1[1]).min(p2[1]).floor() as i32;
-    let max_y = p0[1].max(p1[1]).max(p2[1]).ceil() as i32;
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let min_x = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(0);
+    let max_x = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).min(w - 1);
+    let min_y = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(0);
+    let max_y = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).min(h - 1);
 
     let edge = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
         (c[0] - a[0]) * (b[1] - a[1]) - (c[1] - a[1]) * (b[0] - a[0])
@@ -546,11 +574,12 @@ fn draw_bitmap_text(
     col: Rgba<u8>,
 ) {
     let mut cx = x.round() as i32;
-    let cy = y.round() as i32;
+    let mut cy = y.round() as i32;
     let s = scale.max(1);
     for ch in text.chars() {
         if ch == '\n' {
             cx = x.round() as i32;
+            cy += 8 * s;
             continue;
         }
         let glyph = glyph_5x7(ch);
@@ -674,5 +703,54 @@ mod tests {
         let rendered = render_annotations_to_image(&base, &items);
         assert_eq!(rendered.get_pixel(20, 10).0, [255, 0, 0, 255]);
         assert_ne!(rendered.get_pixel(50, 50).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn test_render_annotations_edge_and_degenerate_inputs() {
+        let base: RgbaImage = ImageBuffer::from_pixel(32, 32, Rgba([10, 20, 30, 255]));
+        let items = vec![
+            AnnotationItem {
+                kind: ToolKind::Arrow,
+                points: vec![],
+                color: [255, 0, 0, 255],
+                stroke_width: 3.0,
+                text: String::new(),
+                step_number: 0,
+            },
+            AnnotationItem {
+                kind: ToolKind::Rect,
+                points: vec![[5.0, 5.0]],
+                color: [0, 255, 0, 255],
+                stroke_width: 2.0,
+                text: String::new(),
+                step_number: 0,
+            },
+            AnnotationItem {
+                kind: ToolKind::Ellipse,
+                points: vec![[-100.0, -100.0], [500.0, 500.0]],
+                color: [0, 0, 255, 255],
+                stroke_width: 4.0,
+                text: String::new(),
+                step_number: 0,
+            },
+            AnnotationItem {
+                kind: ToolKind::Text,
+                points: vec![[2.0, 2.0]],
+                color: [255, 255, 255, 255],
+                stroke_width: 2.0,
+                text: "A\nB".to_string(),
+                step_number: 0,
+            },
+            AnnotationItem {
+                kind: ToolKind::Pixelate,
+                points: vec![[f32::NAN, 0.0], [10.0, 10.0]],
+                color: [0, 0, 0, 255],
+                stroke_width: 2.0,
+                text: String::new(),
+                step_number: 0,
+            },
+        ];
+        let rendered = render_annotations_to_image(&base, &items);
+        assert_eq!(rendered.dimensions(), (32, 32));
     }
 }
