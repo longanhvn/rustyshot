@@ -301,9 +301,11 @@ pub fn upload_file_to_ftp(local_path: &Path, cfg: &FtpConfig) -> Result<FtpUploa
                 if n == 0 {
                     break;
                 }
-                remote_file
-                    .write_all(&buf[..n])
-                    .map_err(|e| format!("SFTP write failed: {e}"))?;
+                if let Some(chunk) = buf.get(..n) {
+                    remote_file
+                        .write_all(chunk)
+                        .map_err(|e| format!("SFTP write failed: {e}"))?;
+                }
             }
             remote_file
                 .flush()

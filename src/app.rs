@@ -2974,8 +2974,8 @@ impl RustyShotApp {
                                         || item.points.len() == 1
                                     {
                                         item.points.push([img_pt.x, img_pt.y]);
-                                    } else {
-                                        item.points[1] = [img_pt.x, img_pt.y];
+                                    } else if let Some(p1) = item.points.get_mut(1) {
+                                        *p1 = [img_pt.x, img_pt.y];
                                     }
                                 }
                             }
@@ -3702,8 +3702,8 @@ impl RustyShotApp {
                                 || item.points.len() == 1
                             {
                                 item.points.push(pt);
-                            } else {
-                                item.points[1] = pt;
+                            } else if let Some(p1) = item.points.get_mut(1) {
+                                *p1 = pt;
                             }
                         }
                     }

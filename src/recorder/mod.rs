@@ -231,9 +231,11 @@ impl<W: Write + Seek> BuiltInMp4Writer<W> {
 
         self.rgb_scratch.clear();
         for px in src.as_raw().chunks_exact(4) {
-            self.rgb_scratch.push(px[0]);
-            self.rgb_scratch.push(px[1]);
-            self.rgb_scratch.push(px[2]);
+            if let [r, g, b, _] = *px {
+                self.rgb_scratch.push(r);
+                self.rgb_scratch.push(g);
+                self.rgb_scratch.push(b);
+            }
         }
 
         let rgb_slice = RgbSliceU8::new(
@@ -258,10 +260,10 @@ impl<W: Write + Seek> BuiltInMp4Writer<W> {
         let mut avcc_sample = Vec::new();
 
         for nal in nals {
-            if nal.is_empty() {
+            let Some(&first) = nal.first() else {
                 continue;
-            }
-            let nal_type = nal[0] & 0x1F;
+            };
+            let nal_type = first & 0x1F;
             match nal_type {
                 7 => sps = Some(nal.to_vec()),
                 8 => pps = Some(nal.to_vec()),
@@ -344,9 +346,9 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut i = 0;
     let mut start: Option<usize> = None;
     while i < data.len() {
-        let sc_len = if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+        let sc_len = if data.get(i..i + 4) == Some(&[0, 0, 0, 1][..]) {
             4
-        } else if i + 3 <= data.len() && data[i..i + 3] == [0, 0, 1] {
+        } else if data.get(i..i + 3) == Some(&[0, 0, 1][..]) {
             3
         } else {
             0
@@ -354,8 +356,9 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
         if sc_len > 0 {
             if let Some(s) = start
                 && i > s
+                && let Some(slice) = data.get(s..i)
             {
-                nals.push(&data[s..i]);
+                nals.push(slice);
             }
             i += sc_len;
             start = Some(i);
@@ -365,8 +368,9 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     }
     if let Some(s) = start
         && data.len() > s
+        && let Some(slice) = data.get(s..)
     {
-        nals.push(&data[s..]);
+        nals.push(slice);
     }
     nals
 }

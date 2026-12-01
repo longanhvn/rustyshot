@@ -1,6 +1,8 @@
 use crate::capture::{apply_blur_region, apply_pixelate_region};
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Rounding, Stroke, Vec2, pos2, vec2};
 use image::{Rgba, RgbaImage};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
@@ -160,18 +162,18 @@ pub fn paint_annotations_egui(
             }
             ToolKind::Arrow => {
                 if item.points.len() >= 2
-                    && let Some(&last) = item.points.last()
+                    && let (Some(&first), Some(&last)) = (item.points.first(), item.points.last())
                 {
-                    let a = to_screen(item.points[0]);
+                    let a = to_screen(first);
                     let b = to_screen(last);
                     draw_arrow_egui(painter, a, b, sw, col);
                 }
             }
             ToolKind::Rect => {
                 if item.points.len() >= 2
-                    && let Some(&last) = item.points.last()
+                    && let (Some(&first), Some(&last)) = (item.points.first(), item.points.last())
                 {
-                    let a = to_screen(item.points[0]);
+                    let a = to_screen(first);
                     let b = to_screen(last);
                     let rect = Rect::from_two_pos(a, b);
                     painter.rect_stroke(rect, Rounding::same(2.0), Stroke::new(sw, col));
@@ -179,9 +181,9 @@ pub fn paint_annotations_egui(
             }
             ToolKind::Ellipse => {
                 if item.points.len() >= 2
-                    && let Some(&last) = item.points.last()
+                    && let (Some(&first), Some(&last)) = (item.points.first(), item.points.last())
                 {
-                    let a = to_screen(item.points[0]);
+                    let a = to_screen(first);
                     let b = to_screen(last);
                     let rect = Rect::from_two_pos(a, b);
                     painter.add(egui::Shape::ellipse_stroke(
@@ -231,9 +233,9 @@ pub fn paint_annotations_egui(
             }
             ToolKind::Pixelate | ToolKind::Blur => {
                 if item.points.len() >= 2
-                    && let Some(&last) = item.points.last()
+                    && let (Some(&first), Some(&last)) = (item.points.first(), item.points.last())
                 {
-                    let a = to_screen(item.points[0]);
+                    let a = to_screen(first);
                     let b = to_screen(last);
                     let rect = Rect::from_two_pos(a, b);
                     let fill = if item.kind == ToolKind::Pixelate {
@@ -299,10 +301,9 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
         if item.points.len() < 2 {
             continue;
         }
-        let Some(&p1) = item.points.last() else {
+        let (Some(&p0), Some(&p1)) = (item.points.first(), item.points.last()) else {
             continue;
         };
-        let p0 = item.points[0];
         let min_x = p0[0].min(p1[0]).max(0.0) as u32;
         let min_y = p0[1].min(p1[1]).max(0.0) as u32;
         let max_x = p0[0].max(p1[0]).max(0.0) as u32;
@@ -326,11 +327,15 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
 
         match item.kind {
             ToolKind::Pen => {
-                if item.points.len() == 1 {
-                    draw_filled_circle(&mut out, item.points[0][0], item.points[0][1], radius, col);
+                if item.points.len() == 1
+                    && let Some(&p0) = item.points.first()
+                {
+                    draw_filled_circle(&mut out, p0[0], p0[1], radius, col);
                 } else {
                     for win in item.points.windows(2) {
-                        draw_thick_line(&mut out, win[0], win[1], radius, col);
+                        if let [p0, p1] = win {
+                            draw_thick_line(&mut out, *p0, *p1, radius, col);
+                        }
                     }
                 }
             }
@@ -338,23 +343,23 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
                 let marker = Rgba([item.color[0], item.color[1], item.color[2], 95]);
                 let mr = (item.stroke_width * 2.25).max(3.0);
                 for win in item.points.windows(2) {
-                    draw_thick_line(&mut out, win[0], win[1], mr, marker);
+                    if let [p0, p1] = win {
+                        draw_thick_line(&mut out, *p0, *p1, mr, marker);
+                    }
                 }
             }
             ToolKind::Arrow => {
                 if item.points.len() >= 2
-                    && let Some(&b) = item.points.last()
+                    && let (Some(&a), Some(&b)) = (item.points.first(), item.points.last())
                 {
-                    let a = item.points[0];
                     draw_thick_line(&mut out, a, b, radius, col);
                     draw_arrow_head_img(&mut out, a, b, item.stroke_width, col);
                 }
             }
             ToolKind::Rect => {
                 if item.points.len() >= 2
-                    && let Some(&b) = item.points.last()
+                    && let (Some(&a), Some(&b)) = (item.points.first(), item.points.last())
                 {
-                    let a = item.points[0];
                     let x0 = a[0].min(b[0]);
                     let y0 = a[1].min(b[1]);
                     let x1 = a[0].max(b[0]);
@@ -367,9 +372,8 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
             }
             ToolKind::Ellipse => {
                 if item.points.len() >= 2
-                    && let Some(&b) = item.points.last()
+                    && let (Some(&a), Some(&b)) = (item.points.first(), item.points.last())
                 {
-                    let a = item.points[0];
                     let cx = (a[0] + b[0]) * 0.5;
                     let cy = (a[1] + b[1]) * 0.5;
                     let rx = (a[0] - b[0]).abs() * 0.5;
@@ -392,15 +396,12 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
                     draw_filled_circle(&mut out, p[0], p[1], r, col);
                     draw_circle_outline(&mut out, p[0], p[1], r, 1.5, Rgba([255, 255, 255, 255]));
                     let num_str = item.step_number.to_string();
-                    let scale = 2;
-                    let text_w = (num_str.len() as f32) * 6.0 * (scale as f32) - (scale as f32);
-                    let text_h = 7.0 * (scale as f32);
-                    draw_bitmap_text(
+                    draw_step_badge_text(
                         &mut out,
-                        p[0] - text_w * 0.5,
-                        p[1] - text_h * 0.5,
+                        p[0],
+                        p[1],
                         &num_str,
-                        scale,
+                        15.0,
                         Rgba([255, 255, 255, 255]),
                     );
                 }
@@ -409,16 +410,16 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
                 if let Some(&p) = item.points.first()
                     && !item.text.is_empty()
                 {
-                    let scale = ((item.stroke_width * 0.85).round() as i32).clamp(2, 6);
-                    draw_bitmap_text(
+                    let font_px = (item.stroke_width * 5.0).clamp(11.0, 48.0);
+                    draw_rich_text(
                         &mut out,
                         p[0] + 1.5,
                         p[1] + 1.5,
+                        font_px,
                         &item.text,
-                        scale,
                         Rgba([0, 0, 0, 180]),
                     );
-                    draw_bitmap_text(&mut out, p[0], p[1], &item.text, scale, col);
+                    draw_rich_text(&mut out, p[0], p[1], font_px, &item.text, col);
                 }
             }
             ToolKind::Pixelate | ToolKind::Blur | ToolKind::Select => {}
@@ -562,6 +563,143 @@ fn fill_triangle(img: &mut RgbaImage, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], 
                 blend_pixel(img, x, y, col);
             }
         }
+    }
+}
+
+fn system_ttf_font() -> Option<&'static FontArc> {
+    static FONT_CACHE: OnceLock<Option<FontArc>> = OnceLock::new();
+    FONT_CACHE
+        .get_or_init(|| {
+            let candidates: &[&str] = if cfg!(target_os = "windows") {
+                &[
+                    r"C:\Windows\Fonts\segoeui.ttf",
+                    r"C:\Windows\Fonts\tahoma.ttf",
+                    r"C:\Windows\Fonts\arial.ttf",
+                ]
+            } else if cfg!(target_os = "macos") {
+                &[
+                    "/System/Library/Fonts/SFNS.ttf",
+                    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                    "/Library/Fonts/Arial.ttf",
+                ]
+            } else {
+                &[
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                ]
+            };
+
+            for path in candidates {
+                if let Ok(bytes) = std::fs::read(path)
+                    && let Ok(font) = FontArc::try_from_vec(bytes)
+                {
+                    return Some(font);
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+fn draw_step_badge_text(
+    img: &mut RgbaImage,
+    cx: f32,
+    cy: f32,
+    text: &str,
+    font_px: f32,
+    col: Rgba<u8>,
+) {
+    if let Some(font) = system_ttf_font() {
+        let scale = PxScale::from(font_px);
+        let scaled = font.as_scaled(scale);
+        let mut total_w = 0.0f32;
+        let mut prev_id = None;
+        for ch in text.chars() {
+            let gid = font.glyph_id(ch);
+            if let Some(prev) = prev_id {
+                total_w += scaled.kern(prev, gid);
+            }
+            total_w += scaled.h_advance(gid);
+            prev_id = Some(gid);
+        }
+        let line_h = scaled.ascent() - scaled.descent();
+        let start_x = cx - total_w * 0.5;
+        let start_y = cy - line_h * 0.5;
+        draw_ttf_line(img, font, scale, start_x, start_y, text, col);
+        return;
+    }
+
+    let scale = 2;
+    let text_w = (text.len() as f32) * 6.0 * (scale as f32) - (scale as f32);
+    let text_h = 7.0 * (scale as f32);
+    draw_bitmap_text(img, cx - text_w * 0.5, cy - text_h * 0.5, text, scale, col);
+}
+
+fn draw_rich_text(
+    img: &mut RgbaImage,
+    x: f32,
+    y: f32,
+    font_px: f32,
+    text: &str,
+    col: Rgba<u8>,
+) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    if let Some(font) = system_ttf_font() {
+        let scale = PxScale::from(font_px.clamp(8.0, 96.0));
+        let scaled = font.as_scaled(scale);
+        let line_step = (scaled.ascent() - scaled.descent() + scaled.line_gap()).max(font_px * 1.15);
+        for (idx, line) in text.split('\n').enumerate() {
+            draw_ttf_line(img, font, scale, x, y + (idx as f32) * line_step, line, col);
+        }
+        return;
+    }
+
+    let bitmap_scale = ((font_px / 6.0).round() as i32).clamp(2, 6);
+    draw_bitmap_text(img, x, y, text, bitmap_scale, col);
+}
+
+fn draw_ttf_line(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    scale: PxScale,
+    x: f32,
+    y: f32,
+    line: &str,
+    col: Rgba<u8>,
+) {
+    let scaled = font.as_scaled(scale);
+    let mut caret_x = x;
+    let baseline_y = y + scaled.ascent();
+    let mut prev_id = None;
+    let base_alpha = col.0[3] as f32;
+
+    for ch in line.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(prev) = prev_id {
+            caret_x += scaled.kern(prev, gid);
+        }
+        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(caret_x, baseline_y));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let ox = bounds.min.x.floor() as i32;
+            let oy = bounds.min.y.floor() as i32;
+            outlined.draw(|gx, gy, cov| {
+                let a = (cov.clamp(0.0, 1.0) * base_alpha).round() as u8;
+                if a > 0 {
+                    blend_pixel(
+                        img,
+                        ox + gx as i32,
+                        oy + gy as i32,
+                        Rgba([col.0[0], col.0[1], col.0[2], a]),
+                    );
+                }
+            });
+        }
+        caret_x += scaled.h_advance(gid);
+        prev_id = Some(gid);
     }
 }
 
@@ -739,6 +877,14 @@ mod tests {
                 color: [255, 255, 255, 255],
                 stroke_width: 2.0,
                 text: "A\nB".to_string(),
+                step_number: 0,
+            },
+            AnnotationItem {
+                kind: ToolKind::Text,
+                points: vec![[4.0, 10.0]],
+                color: [255, 220, 0, 255],
+                stroke_width: 3.0,
+                text: "Tiếng Việt\ncó dấu".to_string(),
                 step_number: 0,
             },
             AnnotationItem {

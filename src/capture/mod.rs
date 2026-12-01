@@ -44,10 +44,13 @@ pub fn capture_primary_screen() -> Result<ScreenCaptureResult, String> {
     if monitors.is_empty() {
         return Err("No monitors detected".to_string());
     }
+    let Some(first_monitor) = monitors.first() else {
+        return Err("No monitors detected".to_string());
+    };
     let primary = monitors
         .iter()
         .find(|m| m.is_primary().unwrap_or(false))
-        .unwrap_or(&monitors[0]);
+        .unwrap_or(first_monitor);
 
     let origin_x = primary.x().unwrap_or(0);
     let origin_y = primary.y().unwrap_or(0);

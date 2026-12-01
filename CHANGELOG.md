@@ -2,6 +2,13 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.3.23] - 2026-12-01
+### Nâng cấp chất lượng chữ xuất ảnh & siết chặt an toàn bộ nhớ
+- **Vẽ chữ tiếng Việt sắc nét & khử răng cưa khi xuất ảnh (`src/editor/mod.rs`):**
+  - Tích hợp `ab_glyph` nạp font Unicode hệ thống (`Segoe UI` / `Tahoma` / `Noto Sans` / `SFNS`) để render chữ (`ToolKind::Text`) và số thứ tự (`ToolKind::StepBadge`) khi lưu/copy ảnh ra clipboard với độ nét cao, hỗ trợ đầy đủ dấu tiếng Việt và nhiều dòng (`\n`), đồng thời vẫn giữ fallback bitmap khi thiếu font hệ thống.
+- **Triệt tiêu 100% truy cập mảng trực tiếp (`clippy::indexing_slicing`):**
+  - Loại bỏ toàn bộ 26 điểm dùng `[i]` / cắt slice trực tiếp trên `src/app.rs`, `src/capture/mod.rs`, `src/editor/mod.rs`, `src/recorder/mod.rs` và `src/uploader/mod.rs` (thay bằng `.first()`, `.get()`, `.get_mut()`, `.chunks_exact()`).
+
 ## [0.3.22] - 2026-12-01
 ### Cải thiện độ ổn định, đa màn hình DPI hỗn hợp & sửa lỗi trọng tâm (từ v0.3.18 – v0.3.22)
 - **Hỗ trợ chuẩn xác 2 màn hình khác DPI (ví dụ `150%` + `100%`) & kéo cửa sổ giữa các màn hình (`v0.3.18` – `v0.3.20`):**
