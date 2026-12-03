@@ -80,6 +80,17 @@ pub fn capture_primary_screen() -> Result<ScreenCaptureResult, String> {
     })
 }
 
+pub fn capture_single_monitor_at(target_x: i32, target_y: i32) -> Result<RgbaImage, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
+    let found = monitors
+        .into_iter()
+        .find(|m| m.x().unwrap_or(0) == target_x && m.y().unwrap_or(0) == target_y)
+        .ok_or_else(|| "Target monitor not found".to_string())?;
+    found
+        .capture_image()
+        .map_err(|e| format!("Monitor capture failed: {e}"))
+}
+
 pub fn capture_all_monitors_composite() -> Result<ScreenCaptureResult, String> {
     let monitors = xcap::Monitor::all().map_err(|e| format!("Failed to enumerate monitors: {e}"))?;
     if monitors.is_empty() {

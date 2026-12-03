@@ -1,4 +1,6 @@
-use crate::capture::{capture_all_monitors_composite, crop_rgba_image};
+use crate::capture::{
+    MonitorBounds, capture_all_monitors_composite, capture_single_monitor_at, crop_rgba_image,
+};
 use crate::storage::VideoFormatChoice;
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
@@ -25,8 +27,11 @@ pub struct RecordingResult {
 
 pub struct RecordingHandle {
     stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
     frame_count: Arc<AtomicU64>,
-    started_at: Instant,
+    active_elapsed_ms: Arc<AtomicU64>,
+    origin: (i32, i32),
+    monitors: Vec<MonitorBounds>,
     output_path: PathBuf,
     format: VideoFormatChoice,
     join_handle: Option<JoinHandle<Result<RecordingResult, String>>>,
@@ -38,7 +43,24 @@ impl RecordingHandle {
     }
 
     pub fn elapsed_secs(&self) -> u64 {
-        self.started_at.elapsed().as_secs()
+        self.active_elapsed_ms.load(Ordering::Relaxed) / 1000
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_pause(&self) -> bool {
+        let prev = self.paused_flag.fetch_xor(true, Ordering::Relaxed);
+        !prev
+    }
+
+    pub fn origin(&self) -> (i32, i32) {
+        self.origin
+    }
+
+    pub fn monitors(&self) -> &[MonitorBounds] {
+        &self.monitors
     }
 
     pub fn format(&self) -> VideoFormatChoice {
@@ -60,6 +82,51 @@ impl RecordingHandle {
     }
 }
 
+/// If the recording region fits cleanly inside one monitor (or recording primary fullscreen),
+/// return `(monitor_x, monitor_y, local_region)` so each frame captures only that single monitor.
+fn resolve_single_monitor_target(
+    monitors: &[MonitorBounds],
+    region: Option<[u32; 4]>,
+) -> Option<(i32, i32, Option<[u32; 4]>)> {
+    match region {
+        Some([rx, ry, rw, rh]) => {
+            let r_right = rx.saturating_add(rw);
+            let r_bottom = ry.saturating_add(rh);
+            monitors.iter().find_map(|m| {
+                let m_right = m.img_x.saturating_add(m.width);
+                let m_bottom = m.img_y.saturating_add(m.height);
+                if rx >= m.img_x && ry >= m.img_y && r_right <= m_right && r_bottom <= m_bottom {
+                    Some((m.x, m.y, Some([rx - m.img_x, ry - m.img_y, rw, rh])))
+                } else {
+                    None
+                }
+            })
+        }
+        None => {
+            if monitors.len() == 1
+                && let Some(m) = monitors.first()
+            {
+                Some((m.x, m.y, None))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn capture_frame_fast(
+    single_target: Option<(i32, i32, Option<[u32; 4]>)>,
+    region: Option<[u32; 4]>,
+) -> Result<RgbaImage, String> {
+    if let Some((mx, my, local_reg)) = single_target
+        && let Ok(img) = capture_single_monitor_at(mx, my)
+    {
+        return Ok(crop_optional(&img, local_reg));
+    }
+    let cap = capture_all_monitors_composite()?;
+    Ok(crop_optional(&cap.image, region))
+}
+
 pub fn start_recording(
     output_path: PathBuf,
     format: VideoFormatChoice,
@@ -68,8 +135,11 @@ pub fn start_recording(
 ) -> Result<RecordingHandle, String> {
     let fps = fps.clamp(5, 30);
 
-    // Grab initial frame to determine exact dimensions
+    // Grab initial frame to determine exact dimensions & single-monitor fast path
     let first_cap = capture_all_monitors_composite()?;
+    let origin = (first_cap.origin_x, first_cap.origin_y);
+    let monitors = first_cap.monitors.clone();
+    let single_target = resolve_single_monitor_target(&first_cap.monitors, region);
     let first_img = crop_optional(&first_cap.image, region);
     let raw_w = first_img.width().max(2);
     let raw_h = first_img.height().max(2);
@@ -78,13 +148,18 @@ pub fn start_recording(
     let height = (raw_h & !1).max(2);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let paused_flag = Arc::new(AtomicBool::new(false));
     let frame_count = Arc::new(AtomicU64::new(0));
+    let active_elapsed_ms = Arc::new(AtomicU64::new(0));
     let stop_bg = Arc::clone(&stop_flag);
+    let paused_bg = Arc::clone(&paused_flag);
     let frames_bg = Arc::clone(&frame_count);
+    let elapsed_bg = Arc::clone(&active_elapsed_ms);
     let out_bg = output_path.clone();
 
     let join_handle = thread::spawn(move || -> Result<RecordingResult, String> {
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
+        let default_dur_ms = (1000 / fps.max(1)).max(16);
 
         match format {
             VideoFormatChoice::Mp4 => {
@@ -92,16 +167,24 @@ pub fn start_recording(
                     .map_err(|e| format!("Failed to create MP4 file: {e}"))?;
                 let writer = BufWriter::new(file);
                 let mut mp4_rec = BuiltInMp4Writer::new(writer, width, height, fps)?;
-                mp4_rec.write_rgba_frame(&first_img)?;
+                mp4_rec.write_rgba_frame(&first_img, default_dur_ms)?;
                 frames_bg.fetch_add(1, Ordering::Relaxed);
+                let mut last_frame_at = Instant::now();
 
                 while !stop_bg.load(Ordering::Relaxed) {
+                    if paused_bg.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(60));
+                        last_frame_at = Instant::now();
+                        continue;
+                    }
                     let tick = Instant::now();
-                    if let Ok(cap) = capture_all_monitors_composite() {
-                        let frame_img = crop_optional(&cap.image, region);
-                        if mp4_rec.write_rgba_frame(&frame_img).is_err() {
+                    if let Ok(frame_img) = capture_frame_fast(single_target, region) {
+                        let actual_dur_ms = (last_frame_at.elapsed().as_millis() as u32).clamp(16, 2000);
+                        last_frame_at = Instant::now();
+                        if mp4_rec.write_rgba_frame(&frame_img, actual_dur_ms).is_err() {
                             break;
                         }
+                        elapsed_bg.fetch_add(actual_dur_ms as u64, Ordering::Relaxed);
                         frames_bg.fetch_add(1, Ordering::Relaxed);
                     }
                     let spent = tick.elapsed();
@@ -120,18 +203,26 @@ pub fn start_recording(
                     .set_repeat(Repeat::Infinite)
                     .map_err(|e| format!("GIF repeat error: {e}"))?;
 
-                let delay_ms = (1000 / fps).max(20);
-                let delay = Delay::from_numer_denom_ms(delay_ms, 1);
-
+                let init_delay_ms = default_dur_ms.max(20);
                 encoder
-                    .encode_frame(Frame::from_parts(first_img.clone(), 0, 0, delay))
+                    .encode_frame(Frame::from_parts(
+                        first_img.clone(),
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(init_delay_ms, 1),
+                    ))
                     .map_err(|e| format!("GIF encode error: {e}"))?;
                 frames_bg.fetch_add(1, Ordering::Relaxed);
+                let mut last_frame_at = Instant::now();
 
                 while !stop_bg.load(Ordering::Relaxed) {
+                    if paused_bg.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(60));
+                        last_frame_at = Instant::now();
+                        continue;
+                    }
                     let tick = Instant::now();
-                    if let Ok(cap) = capture_all_monitors_composite() {
-                        let mut frame_img = crop_optional(&cap.image, region);
+                    if let Ok(mut frame_img) = capture_frame_fast(single_target, region) {
                         if frame_img.width() != width || frame_img.height() != height {
                             frame_img = image::imageops::resize(
                                 &frame_img,
@@ -140,12 +231,20 @@ pub fn start_recording(
                                 image::imageops::FilterType::Nearest,
                             );
                         }
+                        let actual_dur_ms = (last_frame_at.elapsed().as_millis() as u32).clamp(20, 2000);
+                        last_frame_at = Instant::now();
                         if encoder
-                            .encode_frame(Frame::from_parts(frame_img, 0, 0, delay))
+                            .encode_frame(Frame::from_parts(
+                                frame_img,
+                                0,
+                                0,
+                                Delay::from_numer_denom_ms(actual_dur_ms, 1),
+                            ))
                             .is_err()
                         {
                             break;
                         }
+                        elapsed_bg.fetch_add(actual_dur_ms as u64, Ordering::Relaxed);
                         frames_bg.fetch_add(1, Ordering::Relaxed);
                     }
                     let spent = tick.elapsed();
@@ -167,8 +266,11 @@ pub fn start_recording(
 
     Ok(RecordingHandle {
         stop_flag,
+        paused_flag,
         frame_count,
-        started_at: Instant::now(),
+        active_elapsed_ms,
+        origin,
+        monitors,
         output_path,
         format,
         join_handle: Some(join_handle),
@@ -188,34 +290,33 @@ struct BuiltInMp4Writer<W: Write + Seek> {
     pending_writer: Option<W>,
     width: u32,
     height: u32,
-    frame_duration_ms: u32,
-    frame_idx: u64,
+    pts_ms: u64,
     rgb_scratch: Vec<u8>,
 }
 
 impl<W: Write + Seek> BuiltInMp4Writer<W> {
     fn new(writer: W, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        let bps = ((width as u64 * height as u64 * fps as u64) / 12).clamp(2_000_000, 14_000_000)
+            as u32;
         let cfg = EncoderConfig::new()
             .max_frame_rate(FrameRate::from_hz(fps as f32))
-            .bitrate(openh264::encoder::BitRate::from_bps(4_000_000))
+            .bitrate(openh264::encoder::BitRate::from_bps(bps))
             .skip_frames(false);
         let api = openh264::OpenH264API::from_source();
         let encoder = Encoder::with_api_config(api, cfg)
             .map_err(|e| format!("Failed to initialize built-in H.264 encoder: {e}"))?;
-        let frame_duration_ms = (1000 / fps.max(1)).max(1);
         Ok(Self {
             encoder,
             mp4: None,
             pending_writer: Some(writer),
             width,
             height,
-            frame_duration_ms,
-            frame_idx: 0,
+            pts_ms: 0,
             rgb_scratch: Vec::with_capacity((width * height * 3) as usize),
         })
     }
 
-    fn write_rgba_frame(&mut self, img: &RgbaImage) -> Result<(), String> {
+    fn write_rgba_frame(&mut self, img: &RgbaImage, duration_ms: u32) -> Result<(), String> {
         let normalized;
         let src = if img.width() == self.width && img.height() == self.height {
             img
@@ -315,9 +416,10 @@ impl<W: Write + Seek> BuiltInMp4Writer<W> {
         if !avcc_sample.is_empty()
             && let Some(ref mut mp4_writer) = self.mp4
         {
+            let dur = duration_ms.max(1);
             let sample = Mp4Sample {
-                start_time: self.frame_idx * self.frame_duration_ms as u64,
-                duration: self.frame_duration_ms,
+                start_time: self.pts_ms,
+                duration: dur,
                 rendering_offset: 0,
                 is_sync,
                 bytes: Bytes::from(avcc_sample),
@@ -325,7 +427,7 @@ impl<W: Write + Seek> BuiltInMp4Writer<W> {
             mp4_writer
                 .write_sample(1, &sample)
                 .map_err(|e| format!("MP4 write_sample failed: {e}"))?;
-            self.frame_idx += 1;
+            self.pts_ms = self.pts_ms.saturating_add(dur as u64);
         }
 
         Ok(())
@@ -386,7 +488,7 @@ mod tests {
         let mut rec = BuiltInMp4Writer::new(buf, 64, 64, 15).expect("encoder init");
         let img = RgbaImage::from_pixel(64, 64, image::Rgba([56, 189, 248, 255]));
         for _ in 0..3 {
-            rec.write_rgba_frame(&img).expect("write frame");
+            rec.write_rgba_frame(&img, 66).expect("write frame");
         }
         let mut mp4_writer = rec.mp4.take().expect("mp4 writer initialized");
         mp4_writer.write_end().expect("finalize");

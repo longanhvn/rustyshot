@@ -49,9 +49,10 @@ fn main() -> eframe::Result<()> {
     let app_icon = egui::IconData { rgba, width: w, height: h };
 
     let native_options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_app_id("rustyshot")
-            .with_title("RustyShot v0.3.23 - Cross-Platform Screenshot, Recorder & Annotation")
+            .with_title("RustyShot v0.35 - Cross-Platform Screenshot, Recorder & Annotation")
             .with_inner_size([860.0, 560.0])
             .with_min_inner_size([640.0, 420.0])
             .with_icon(app_icon),

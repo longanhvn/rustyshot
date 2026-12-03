@@ -2,6 +2,20 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.35] - 2026-12-03
+### Chuyển sang quy cách phiên bản 2 cấp (`v0.35`) & đại tu trải nghiệm quay video + độ ổn định GPU
+- **Chuyển backend đồ họa sang `wgpu` (`Cargo.toml`, `src/main.rs`):**
+  - Thay `glow` (OpenGL/WGL) bằng `eframe::Renderer::Wgpu` (DirectX 12 / Vulkan trên Windows, Metal trên macOS), triệt tiêu hoàn toàn lỗi crash `0xC0000005` tại driver Intel Iris Xe (`igxelpicd64.dll`) khi đóng thanh điều khiển quay nổi (`RustyShot REC`), viền vùng quay hoặc cửa sổ ảnh ghim (`Pin`).
+- **Luồng quay video Fullscreen / Region / Tray mượt mà & sạch 100% (`src/app.rs`, `src/tray/mod.rs`):**
+  - Ẩn/cloak cửa sổ chính (`DWMWA_CLOAK = 1` + `SW_SHOWNOACTIVATE`) và đóng Overlay trước ~160ms (`pending_record_start`) trước khi ghi frame đầu tiên để video không bao giờ dính giao diện RustyShot, đồng thời giữ vòng lặp UI hoạt động để thanh `RustyShot REC` đếm giờ và nhận nút bấm tức thì.
+  - Tôn trọng bộ đếm trễ (`Delay 0s / 3s / ...`) khi bắt đầu quay toàn màn hình từ Dashboard; phím tắt `ToggleRecord` khi app đang ẩn dưới System Tray sẽ quay ngầm và tự trả về đúng trạng thái trước đó khi dừng.
+  - Bổ sung **Record Region** vào menu System Tray; khi chọn vùng quay (`RegionOverlay`), khung chọn đổi viền đỏ, hiển thị hướng dẫn song ngữ EN/VI, nút **🎬 Start REC** nổi bật và chặn vùng quá nhỏ (`< 16×16 px`).
+  - Tự động đặt thanh nổi `RustyShot REC` ra ngoài vùng đang quay; bổ sung nút **✖ (Discard)** để hủy nhanh và xóa file tạm trên cả thanh nổi lẫn Dashboard Banner, kèm nút **⏸ Pause / ▶ Resume** trực tiếp trên Banner.
+  - Đóng gói hoàn chỉnh file video (`handle.stop()`) khi thoát app (`TrayAction::Quit`) lúc đang quay, reset trạng thái ẩn nếu người dùng chủ động mở Dashboard (`ShowApp`), và chặn quay chồng khi đang finalize video.
+- **Tối ưu bộ mã hóa quay video & phát lại trong History (`src/recorder/mod.rs`, `src/capture/mod.rs`, `src/app.rs`):**
+  - Thêm `capture_single_monitor_at` tăng tốc chụp từng frame khi vùng quay nằm trọn trong 1 màn hình; ghi PTS/duration theo thời gian thực (`actual_dur_ms`) để video đúng tốc độ thực tế ngay cả khi Pause/Resume hoặc tải CPU cao; tự động điều chỉnh bitrate H.264 (`2–14 Mbps`) theo độ phân giải & FPS.
+  - Trong **History**: hiển thị badge `🎬 MP4` / `🎞 GIF` rõ ràng và thêm nút **▶ Play** (hoặc bấm vào thumbnail) để mở phát ngay bằng trình xem video mặc định.
+
 ## [0.3.23] - 2026-12-01
 ### Nâng cấp chất lượng chữ xuất ảnh & siết chặt an toàn bộ nhớ
 - **Vẽ chữ tiếng Việt sắc nét & khử răng cưa khi xuất ảnh (`src/editor/mod.rs`):**

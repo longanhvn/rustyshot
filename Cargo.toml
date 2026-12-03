@@ -1,12 +1,12 @@
 [package]
 name = "rustyshot"
-version = "0.3.23"
+version = "0.35.0"
 edition = "2024"
 description = "Fast, lightweight, cross-platform screenshot, screen recorder & annotation tool written in pure Rust"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.30", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.30", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
 egui = "0.30"
 ab_glyph = "0.2"
 xcap = "0.9"

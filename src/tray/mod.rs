@@ -11,6 +11,7 @@ pub enum TrayAction {
     CaptureFullscreen,
     CaptureWindow,
     ToggleRecord,
+    RecordRegion,
     ColorPicker,
     OpenFolder,
     ShowApp,
@@ -35,6 +36,7 @@ pub struct TrayController {
     id_fullscreen: MenuId,
     id_window: MenuId,
     id_record: MenuId,
+    id_record_region: MenuId,
     id_color_picker: MenuId,
     id_open_folder: MenuId,
     id_show: MenuId,
@@ -54,6 +56,7 @@ impl TrayController {
         let item_fullscreen = MenuItem::new("Capture Fullscreen", true, None);
         let item_window = MenuItem::new("Capture Window", true, None);
         let item_record = MenuItem::new("Start / Stop Recording", true, None);
+        let item_record_region = MenuItem::new("Record Region", true, None);
         let item_color_picker = MenuItem::new("Screen Color Picker", true, None);
         let item_folder = MenuItem::new("Open Screenshots Folder", true, None);
         let item_show = MenuItem::new("Show RustyShot", true, None);
@@ -63,6 +66,7 @@ impl TrayController {
         let id_fullscreen = item_fullscreen.id().clone();
         let id_window = item_window.id().clone();
         let id_record = item_record.id().clone();
+        let id_record_region = item_record_region.id().clone();
         let id_color_picker = item_color_picker.id().clone();
         let id_open_folder = item_folder.id().clone();
         let id_show = item_show.id().clone();
@@ -72,6 +76,7 @@ impl TrayController {
         let _ = menu.append(&item_fullscreen);
         let _ = menu.append(&item_window);
         let _ = menu.append(&item_record);
+        let _ = menu.append(&item_record_region);
         let _ = menu.append(&item_color_picker);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_folder);
@@ -95,6 +100,7 @@ impl TrayController {
             id_fullscreen,
             id_window,
             id_record,
+            id_record_region,
             id_color_picker,
             id_open_folder,
             id_show,
@@ -109,6 +115,7 @@ pub struct TrayIdMap {
     id_fullscreen: MenuId,
     id_window: MenuId,
     id_record: MenuId,
+    id_record_region: MenuId,
     id_color_picker: MenuId,
     id_open_folder: MenuId,
     id_show: MenuId,
@@ -125,6 +132,8 @@ impl TrayIdMap {
             Some(TrayAction::CaptureWindow)
         } else if *id == self.id_record {
             Some(TrayAction::ToggleRecord)
+        } else if *id == self.id_record_region {
+            Some(TrayAction::RecordRegion)
         } else if *id == self.id_color_picker {
             Some(TrayAction::ColorPicker)
         } else if *id == self.id_open_folder {
@@ -208,6 +217,7 @@ impl TrayController {
             id_fullscreen: self.id_fullscreen.clone(),
             id_window: self.id_window.clone(),
             id_record: self.id_record.clone(),
+            id_record_region: self.id_record_region.clone(),
             id_color_picker: self.id_color_picker.clone(),
             id_open_folder: self.id_open_folder.clone(),
             id_show: self.id_show.clone(),
