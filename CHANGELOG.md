@@ -2,6 +2,16 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.36] - 2026-12-06
+### Cải thiện UX đa màn hình và DPI hỗn hợp
+- Hoãn kẹp cửa sổ Dashboard/Editor vào vùng làm việc cho tới khi thả chuột sau chuyển DPI; bỏ qua cửa sổ maximize để tránh tranh chấp vị trí với Windows.
+- Hoãn tự co ảnh ghim khi đang giữ chuột kéo; giữ giới hạn kích thước theo màn hình sau thao tác.
+- Cấu hình Windows wgpu ưu tiên DX12/Vulkan, độ trễ tối đa một frame, tái tạo surface khi Lost/Outdated; giữ xử lý Timeout bằng bỏ frame.
+- Hạ kích thước cửa sổ tối thiểu xuống 560×400 logical points để hỗ trợ Snap trên màn hình DPI cao.
+- Các thẻ Capture/Record tự xuống hàng và thay đổi số cột theo chiều rộng cửa sổ.
+- Hộp thoại chọn cửa sổ và thêm chữ có thể di chuyển, giới hạn trong viewport; bổ sung nhãn Anh–Việt và Escape cho trình chọn cửa sổ.
+- Kiểm chứng: 13 unit tests pass; Clippy host và Windows GNU không cảnh báo; Windows binary stripped, không phụ thuộc libstdc++-6.dll. Hành vi kéo qua hai màn hình vật lý vẫn cần kiểm thử thực tế trên Windows.
+
 ## [0.35] - 2026-12-03
 ### Chuyển sang quy cách phiên bản 2 cấp (`v0.35`) & đại tu trải nghiệm quay video + độ ổn định GPU
 - **Chuyển backend đồ họa sang `wgpu` (`Cargo.toml`, `src/main.rs`):**

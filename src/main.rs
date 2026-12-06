@@ -18,6 +18,46 @@ use tray::generate_app_icon_rgba;
 
 const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47831";
 
+#[cfg(target_os = "windows")]
+fn build_windows_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration, WgpuSetup};
+    use eframe::wgpu;
+
+    WgpuConfiguration {
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: Some(1),
+        wgpu_setup: WgpuSetup::CreateNew {
+            supported_backends: wgpu::util::backend_bits_from_env()
+                .unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN),
+            power_preference: wgpu::util::power_preference_from_env()
+                .unwrap_or(wgpu::PowerPreference::LowPower),
+            device_descriptor: Arc::new(|adapter| {
+                let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+                    wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    wgpu::Limits::default()
+                };
+                wgpu::DeviceDescriptor {
+                    label: Some("rustyshot wgpu device"),
+                    required_features: wgpu::Features::default(),
+                    required_limits: wgpu::Limits {
+                        max_texture_dimension_2d: 8192,
+                        ..base_limits
+                    },
+                    memory_hints: wgpu::MemoryHints::Performance,
+                }
+            }),
+        },
+        on_surface_error: Arc::new(|err| match err {
+            // Immediately recreate DXGI/Vulkan swapchain when dragging across monitors with different DPI/refresh rates
+            wgpu::SurfaceError::Lost
+            | wgpu::SurfaceError::Outdated
+            | wgpu::SurfaceError::OutOfMemory => SurfaceErrorAction::RecreateSurface,
+            wgpu::SurfaceError::Timeout => SurfaceErrorAction::SkipFrame,
+        }),
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let show_signal = Arc::new(AtomicBool::new(false));
 
@@ -48,13 +88,27 @@ fn main() -> eframe::Result<()> {
     let (rgba, w, h) = generate_app_icon_rgba();
     let app_icon = egui::IconData { rgba, width: w, height: h };
 
+    #[cfg(target_os = "windows")]
+    let native_options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: build_windows_wgpu_options(),
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("rustyshot")
+            .with_title("RustyShot v0.36 - Cross-Platform Screenshot, Recorder & Annotation")
+            .with_inner_size([860.0, 560.0])
+            .with_min_inner_size([560.0, 400.0])
+            .with_icon(app_icon),
+        ..Default::default()
+    };
+
+    #[cfg(not(target_os = "windows"))]
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_app_id("rustyshot")
-            .with_title("RustyShot v0.35 - Cross-Platform Screenshot, Recorder & Annotation")
+            .with_title("RustyShot v0.36 - Cross-Platform Screenshot, Recorder & Annotation")
             .with_inner_size([860.0, 560.0])
-            .with_min_inner_size([640.0, 420.0])
+            .with_min_inner_size([560.0, 400.0])
             .with_icon(app_icon),
         ..Default::default()
     };

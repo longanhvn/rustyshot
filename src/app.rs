@@ -350,6 +350,20 @@ fn win32_set_window_bounds(
 }
 
 #[cfg(target_os = "windows")]
+fn win32_is_left_mouse_down() -> bool {
+    unsafe extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+    const VK_LBUTTON: i32 = 0x01;
+    unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win32_is_left_mouse_down() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
 fn win32_clamp_window_to_work_area(hwnd: isize) {
     if hwnd == 0 {
         return;
@@ -362,6 +376,7 @@ fn win32_clamp_window_to_work_area(hwnd: isize) {
         dw_flags: u32,
     }
     unsafe extern "system" {
+        fn IsZoomed(hwnd: isize) -> i32;
         fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
         fn GetWindowRect(hwnd: isize, lp_rect: *mut Win32Rect) -> i32;
@@ -380,6 +395,10 @@ fn win32_clamp_window_to_work_area(hwnd: isize) {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
     unsafe {
+        // Never fight Windows when the window is maximized
+        if IsZoomed(hwnd) != 0 {
+            return;
+        }
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if hmon == 0 {
             return;
@@ -583,6 +602,7 @@ pub struct RustyShotApp {
     pending_bounds: Option<(i32, i32, i32, i32, bool)>,
     overlay_target_bounds: Option<(i32, i32, i32, i32)>,
     last_native_pixels_per_point: f32,
+    pending_work_area_clamp: bool,
     uncloak_countdown: u8,
     uncloak_focus: bool,
     window_hidden_in_tray: bool,
@@ -797,6 +817,7 @@ impl RustyShotApp {
             pending_bounds: None,
             overlay_target_bounds: None,
             last_native_pixels_per_point: cc.egui_ctx.native_pixels_per_point().unwrap_or(1.0),
+            pending_work_area_clamp: false,
             uncloak_countdown: 0,
             uncloak_focus: false,
             window_hidden_in_tray: false,
@@ -1165,7 +1186,8 @@ impl RustyShotApp {
                         pctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(nw, nh)));
                     }
                     let cur_inner = pctx.screen_rect().size();
-                    if cur_inner.x > mon_lim.x + 2.0 || cur_inner.y > mon_lim.y + 2.0 {
+                    let dragging_pin = pctx.input(|i| i.pointer.primary_down());
+                    if !dragging_pin && (cur_inner.x > mon_lim.x + 2.0 || cur_inner.y > mon_lim.y + 2.0) {
                         pctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
                             cur_inner.x.min(mon_lim.x),
                             cur_inner.y.min(mon_lim.y),
@@ -2093,10 +2115,12 @@ impl RustyShotApp {
 
             match self.active_tab {
                 DashboardTab::Capture => {
-                    let card_w = ((ui.available_width() - 20.0) / 3.0).max(165.0);
+                    let avail_w = ui.available_width();
+                    let cols1 = if avail_w >= 460.0 { 3.0 } else if avail_w >= 300.0 { 2.0 } else { 1.0 };
+                    let card_w = ((avail_w - 10.0 * (cols1 - 1.0)) / cols1).max(130.0);
                     // Row 1: Screenshot actions
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                         if capture_card_btn(
                             ui,
                             tr(lang, "✂ Region Capture", "✂ Chụp vùng"),
@@ -2133,9 +2157,11 @@ impl RustyShotApp {
                     });
                     ui.add_space(8.0);
                     // Row 2: Record Full, Record Region, Color Picker, Paste/Open
-                    let card_w4 = ((ui.available_width() - 30.0) / 4.0).max(130.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                    let avail_w2 = ui.available_width();
+                    let cols2 = if avail_w2 >= 540.0 { 4.0 } else if avail_w2 >= 270.0 { 2.0 } else { 1.0 };
+                    let card_w4 = ((avail_w2 - 10.0 * (cols2 - 1.0)) / cols2).max(125.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                         let rec_sub = format!(
                             "{} · {}fps ({})",
                             self.config.video_format.extension().to_uppercase(),
@@ -2684,16 +2710,22 @@ impl RustyShotApp {
 
         // Window Picker Modal
         if self.show_window_picker {
+            let lang = self.config.language;
             let mut open = self.show_window_picker;
             let mut picked_id: Option<u32> = None;
-            egui::Window::new("🪟 Select Window to Capture")
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                open = false;
+            }
+            egui::Window::new(tr(lang, "🪟 Select Window to Capture", "🪟 Chọn cửa sổ để chụp"))
                 .open(&mut open)
                 .collapsible(false)
                 .constrain_to(ctx.screen_rect())
                 .max_size((ctx.screen_rect().size() - vec2(16.0, 16.0)).max(vec2(280.0, 220.0)))
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .default_size(vec2(460.0, 340.0))
                 .show(ctx, |ui| {
-                    if ui.button("🔄 Refresh Window List").clicked() {
+                    if ui.button(tr(lang, "🔄 Refresh Window List", "🔄 Làm mới danh sách cửa sổ")).clicked() {
                         self.window_list = list_capturable_windows().unwrap_or_default();
                     }
                     ui.separator();
@@ -3813,17 +3845,23 @@ impl RustyShotApp {
 
         // Inline Text Input Modal on Overlay
         if let Some(pos) = self.pending_text_pos {
-            egui::Window::new("Add Text")
+            let lang = self.config.language;
+            egui::Window::new(tr(lang, "Add Text", "Thêm chữ"))
                 .collapsible(false)
                 .resizable(false)
                 .constrain_to(ctx.screen_rect())
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .show(ctx, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::multiline(&mut self.pending_text_buf)
                             .desired_rows(3)
                             .desired_width(260.0)
-                            .hint_text("Enter text (Ctrl+Enter to add, Esc to cancel)"),
+                            .hint_text(tr(
+                                lang,
+                                "Enter text (Ctrl+Enter to add, Esc to cancel)",
+                                "Nhập chữ (Ctrl+Enter để thêm, Esc để hủy)",
+                            )),
                     );
                     resp.request_focus();
                     let add_pressed = ui.input(|i| {
@@ -4158,17 +4196,23 @@ impl RustyShotApp {
         });
 
         if let Some(pos) = self.pending_text_pos {
-            egui::Window::new("Add Text")
+            let lang = self.config.language;
+            egui::Window::new(tr(lang, "Add Text", "Thêm chữ"))
                 .collapsible(false)
                 .resizable(false)
                 .constrain_to(ctx.screen_rect())
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(Align2::CENTER_CENTER)
+                .default_pos(ctx.screen_rect().center())
                 .show(ctx, |ui| {
                     let resp = ui.add(
                         egui::TextEdit::multiline(&mut self.pending_text_buf)
                             .desired_rows(3)
                             .desired_width(260.0)
-                            .hint_text("Enter text (Ctrl+Enter to add, Esc to cancel)"),
+                            .hint_text(tr(
+                                lang,
+                                "Enter text (Ctrl+Enter to add, Esc to cancel)",
+                                "Nhập chữ (Ctrl+Enter để thêm, Esc để hủy)",
+                            )),
                     );
                     resp.request_focus();
                     let add_pressed = ui.input(|i| {
@@ -4296,9 +4340,22 @@ impl eframe::App for RustyShotApp {
         if (native_ppp - self.last_native_pixels_per_point).abs() > 0.01 {
             self.last_native_pixels_per_point = native_ppp;
             if self.mode != AppMode::RegionOverlay && cfg!(target_os = "windows") && self.hwnd != 0 {
-                win32_clamp_window_to_work_area(self.hwnd);
+                self.pending_work_area_clamp = true;
             }
             ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        // Only clamp window into target monitor work area after user finishes dragging (prevents mid-drag window yank)
+        if self.pending_work_area_clamp {
+            if self.mode == AppMode::RegionOverlay || !cfg!(target_os = "windows") || self.hwnd == 0 {
+                self.pending_work_area_clamp = false;
+            } else if win32_is_left_mouse_down() {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                self.pending_work_area_clamp = false;
+                win32_clamp_window_to_work_area(self.hwnd);
+                ctx.request_repaint();
+            }
         }
 
         // Guard against late WM_DPICHANGED / winit decoration-change resizes during RegionOverlay
