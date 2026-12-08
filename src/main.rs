@@ -94,7 +94,7 @@ fn main() -> eframe::Result<()> {
         wgpu_options: build_windows_wgpu_options(),
         viewport: egui::ViewportBuilder::default()
             .with_app_id("rustyshot")
-            .with_title("RustyShot v0.36 - Cross-Platform Screenshot, Recorder & Annotation")
+            .with_title("RustyShot v0.37 - Cross-Platform Screenshot, Recorder & Annotation")
             .with_inner_size([860.0, 560.0])
             .with_min_inner_size([560.0, 400.0])
             .with_icon(app_icon),
@@ -106,7 +106,7 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_app_id("rustyshot")
-            .with_title("RustyShot v0.36 - Cross-Platform Screenshot, Recorder & Annotation")
+            .with_title("RustyShot v0.37 - Cross-Platform Screenshot, Recorder & Annotation")
             .with_inner_size([860.0, 560.0])
             .with_min_inner_size([560.0, 400.0])
             .with_icon(app_icon),

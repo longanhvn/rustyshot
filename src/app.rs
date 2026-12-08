@@ -76,10 +76,144 @@ struct Win32Rect {
 }
 
 #[cfg(target_os = "windows")]
+mod win32_dpi_fix {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct WindowPos {
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    }
+
+    const GWLP_WNDPROC: i32 = -4;
+    const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+
+    static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static IN_DPI_CHANGED: Cell<bool> = const { Cell::new(false) };
+        static PENDING_SUGGESTED_RECT: Cell<Option<Rect>> = const { Cell::new(None) };
+    }
+
+    unsafe extern "system" {
+        fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        fn CallWindowProcW(
+            lp_prev_wnd_func: isize,
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn IsZoomed(hwnd: isize) -> i32;
+    }
+
+    pub fn set_overlay_active(active: bool) {
+        OVERLAY_ACTIVE.store(active, Ordering::Relaxed);
+    }
+
+    pub fn install(hwnd: isize) {
+        if hwnd == 0 || SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd {
+            return;
+        }
+        unsafe {
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, dpi_wndproc as *const () as isize);
+            if prev != 0 {
+                ORIG_WNDPROC.store(prev, Ordering::Release);
+                SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+            }
+        }
+    }
+
+    unsafe extern "system" fn dpi_wndproc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let orig = ORIG_WNDPROC.load(Ordering::Acquire);
+        if orig == 0 {
+            return 0;
+        }
+
+        if msg == WM_NCDESTROY {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
+            }
+            SUBCLASSED_HWND.store(0, Ordering::Release);
+            ORIG_WNDPROC.store(0, Ordering::Release);
+            return unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
+        }
+
+        if msg == WM_DPICHANGED && lparam != 0 && !OVERLAY_ACTIVE.load(Ordering::Relaxed) {
+            // Drop nested re-entrant WM_DPICHANGED to break winit 0.30.13 resize feedback loops
+            if IN_DPI_CHANGED.with(|c| c.get()) {
+                return 0;
+            }
+            let suggested = unsafe { *(lparam as *const Rect) };
+            let sw = suggested.right - suggested.left;
+            let sh = suggested.bottom - suggested.top;
+            let valid = (200..=7680).contains(&sw) && (150..=4320).contains(&sh);
+
+            IN_DPI_CHANGED.with(|c| c.set(true));
+            if valid && unsafe { IsZoomed(hwnd) } == 0 {
+                PENDING_SUGGESTED_RECT.with(|c| c.set(Some(suggested)));
+            }
+            let res = unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
+            PENDING_SUGGESTED_RECT.with(|c| c.set(None));
+            IN_DPI_CHANGED.with(|c| c.set(false));
+            return res;
+        }
+
+        if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
+            // Override winit 0.30.13's buggy conservative_rect + wrong-monitor nudge
+            // with Windows' exact WM_DPICHANGED suggested_rect (issues #4573, #4600)
+            let wp = unsafe { &mut *(lparam as *mut WindowPos) };
+            if (wp.flags & (SWP_NOMOVE | SWP_NOSIZE)) == 0
+                && let Some(sr) = PENDING_SUGGESTED_RECT.with(|c| c.take())
+            {
+                wp.x = sr.left;
+                wp.y = sr.top;
+                wp.cx = sr.right - sr.left;
+                wp.cy = sr.bottom - sr.top;
+            }
+        }
+
+        unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win32_dpi_fix {
+    pub fn set_overlay_active(_active: bool) {}
+}
+
+#[cfg(target_os = "windows")]
 fn win32_init_window_attributes(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    win32_dpi_fix::install(hwnd);
     #[link(name = "dwmapi")]
     unsafe extern "system" {
         fn DwmSetWindowAttribute(
@@ -349,106 +483,7 @@ fn win32_set_window_bounds(
 ) {
 }
 
-#[cfg(target_os = "windows")]
-fn win32_is_left_mouse_down() -> bool {
-    unsafe extern "system" {
-        fn GetAsyncKeyState(v_key: i32) -> i16;
-    }
-    const VK_LBUTTON: i32 = 0x01;
-    unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
-}
 
-#[cfg(not(target_os = "windows"))]
-fn win32_is_left_mouse_down() -> bool {
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn win32_clamp_window_to_work_area(hwnd: isize) {
-    if hwnd == 0 {
-        return;
-    }
-    #[repr(C)]
-    struct MonitorInfo {
-        cb_size: u32,
-        rc_monitor: Win32Rect,
-        rc_work: Win32Rect,
-        dw_flags: u32,
-    }
-    unsafe extern "system" {
-        fn IsZoomed(hwnd: isize) -> i32;
-        fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
-        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
-        fn GetWindowRect(hwnd: isize, lp_rect: *mut Win32Rect) -> i32;
-        fn SetWindowPos(
-            hwnd: isize,
-            hwnd_insert_after: isize,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            u_flags: u32,
-        ) -> i32;
-    }
-    const MONITOR_DEFAULTTONEAREST: u32 = 2;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_NOOWNERZORDER: u32 = 0x0200;
-    unsafe {
-        // Never fight Windows when the window is maximized
-        if IsZoomed(hwnd) != 0 {
-            return;
-        }
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if hmon == 0 {
-            return;
-        }
-        let mut mi = MonitorInfo {
-            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-            rc_monitor: Win32Rect { left: 0, top: 0, right: 0, bottom: 0 },
-            rc_work: Win32Rect { left: 0, top: 0, right: 0, bottom: 0 },
-            dw_flags: 0,
-        };
-        let mut rc = Win32Rect { left: 0, top: 0, right: 0, bottom: 0 };
-        if GetMonitorInfoW(hmon, &mut mi) == 0 || GetWindowRect(hwnd, &mut rc) == 0 {
-            return;
-        }
-        let work_w = (mi.rc_work.right - mi.rc_work.left).max(320);
-        let work_h = (mi.rc_work.bottom - mi.rc_work.top).max(240);
-        let cur_w = rc.right - rc.left;
-        let cur_h = rc.bottom - rc.top;
-        let new_w = cur_w.min(work_w);
-        let new_h = cur_h.min(work_h);
-        let mut new_x = rc.left;
-        let mut new_y = rc.top;
-        if new_x + new_w > mi.rc_work.right {
-            new_x = mi.rc_work.right - new_w;
-        }
-        if new_y + new_h > mi.rc_work.bottom {
-            new_y = mi.rc_work.bottom - new_h;
-        }
-        if new_x < mi.rc_work.left {
-            new_x = mi.rc_work.left;
-        }
-        if new_y < mi.rc_work.top {
-            new_y = mi.rc_work.top;
-        }
-        if new_w != cur_w || new_h != cur_h || new_x != rc.left || new_y != rc.top {
-            SetWindowPos(
-                hwnd,
-                0,
-                new_x,
-                new_y,
-                new_w,
-                new_h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn win32_clamp_window_to_work_area(_hwnd: isize) {}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_background_capture(
@@ -602,7 +637,6 @@ pub struct RustyShotApp {
     pending_bounds: Option<(i32, i32, i32, i32, bool)>,
     overlay_target_bounds: Option<(i32, i32, i32, i32)>,
     last_native_pixels_per_point: f32,
-    pending_work_area_clamp: bool,
     uncloak_countdown: u8,
     uncloak_focus: bool,
     window_hidden_in_tray: bool,
@@ -817,7 +851,6 @@ impl RustyShotApp {
             pending_bounds: None,
             overlay_target_bounds: None,
             last_native_pixels_per_point: cc.egui_ctx.native_pixels_per_point().unwrap_or(1.0),
-            pending_work_area_clamp: false,
             uncloak_countdown: 0,
             uncloak_focus: false,
             window_hidden_in_tray: false,
@@ -2115,6 +2148,7 @@ impl RustyShotApp {
 
             match self.active_tab {
                 DashboardTab::Capture => {
+                    egui::ScrollArea::vertical().id_salt("tab_capture_scroll").show(ui, |ui| {
                     let avail_w = ui.available_width();
                     let cols1 = if avail_w >= 460.0 { 3.0 } else if avail_w >= 300.0 { 2.0 } else { 1.0 };
                     let card_w = ((avail_w - 10.0 * (cols1 - 1.0)) / cols1).max(130.0);
@@ -2253,13 +2287,15 @@ impl RustyShotApp {
                         });
                     });
                     ui.add_space(4.0);
-                    self.render_history_list(ctx, ui, 4);
+                    self.render_history_list(ctx, ui, 4, false);
+                    });
                 }
 
                 DashboardTab::Tools => {
+                    egui::ScrollArea::vertical().id_salt("tab_tools_scroll").show(ui, |ui| {
                     ui.label(RichText::new(tr(lang, "🛠 Screen & Image Tools", "🛠 Công cụ Ảnh & Màn hình")).size(15.0).strong());
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button(tr(lang, "🎨 Launch Screen Color Picker", "🎨 Bật lấy mã màu màn hình")).clicked() {
                             self.trigger_capture(ctx, TrayAction::ColorPicker);
                         }
@@ -2309,9 +2345,11 @@ impl RustyShotApp {
                             self.set_toast(format!("Copied {h}"));
                         }
                     }
+                    });
                 }
 
                 DashboardTab::Upload => {
+                    egui::ScrollArea::vertical().id_salt("tab_upload_scroll").show(ui, |ui| {
                     ui.label(RichText::new(tr(lang, "☁ Upload & FTP Destination", "☁ Cấu hình Upload & FTP")).size(15.0).strong());
                     ui.add_space(8.0);
                     if ui.button(tr(lang, "📤 Upload Any File Now...", "📤 Chọn file bất kỳ để Upload ngay...")).clicked()
@@ -2330,7 +2368,7 @@ impl RustyShotApp {
                         tr(lang, "Open public URL in browser after upload", "Tự mở link Public URL sau khi upload"),
                     );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(tr(lang, "Protocol:", "Giao thức:"));
                         for (proto, default_port) in [
                             (UploadProtocol::Sftp, 22u16),
@@ -2376,7 +2414,7 @@ impl RustyShotApp {
                         ui.end_row();
                     });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button(tr(lang, "🔌 Test FTP Connection", "🔌 Kiểm tra kết nối")).clicked() {
                             let cfg = self.config.ftp.clone();
                             let (tx, rx) = mpsc::channel();
@@ -2394,16 +2432,18 @@ impl RustyShotApp {
                             ui.label(RichText::new(st).size(11.5).color(Color32::from_rgb(56, 189, 248)));
                         }
                     });
+                    });
                 }
 
                 DashboardTab::History => {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(tr(lang, "🕘 Capture History", "🕘 Lịch sử chụp & quay")).size(15.0).strong());
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
+                        let search_w = (ui.available_width() * 0.45).clamp(120.0, 220.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.history_search)
                                 .hint_text(tr(lang, "Filter by name, mode, or date...", "Tìm theo tên, chế độ hoặc ngày..."))
-                                .desired_width(220.0),
+                                .desired_width(search_w),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !self.config.recent_captures.is_empty() && ui.small_button(tr(lang, "Clear All", "Xóa tất cả")).clicked() {
@@ -2414,7 +2454,7 @@ impl RustyShotApp {
                         });
                     });
                     ui.add_space(8.0);
-                    self.render_history_list(ctx, ui, usize::MAX);
+                    self.render_history_list(ctx, ui, usize::MAX, true);
                 }
 
                 DashboardTab::Settings => {
@@ -2755,7 +2795,13 @@ impl RustyShotApp {
         }
     }
 
-    fn render_history_list(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, max_items: usize) {
+    fn render_history_list(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        max_items: usize,
+        use_scroll: bool,
+    ) {
         let query = self.history_search.trim().to_lowercase();
         let filtered: Vec<CaptureRecord> = self
             .config
@@ -2799,7 +2845,7 @@ impl RustyShotApp {
         let mut open_url: Option<String> = None;
         let mut open_folder_path: Option<PathBuf> = None;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let mut render_items = |ui: &mut egui::Ui| {
             for rec in &filtered {
                 egui::Frame::none()
                     .fill(Color32::from_rgb(21, 26, 36))
@@ -2957,7 +3003,12 @@ impl RustyShotApp {
                     });
                 ui.add_space(4.0);
             }
-        });
+        };
+        if use_scroll {
+            egui::ScrollArea::vertical().show(ui, |ui| render_items(ui));
+        } else {
+            render_items(ui);
+        }
 
         if let Some(p) = play_video_path {
             open_folder_in_os(&p);
@@ -4339,23 +4390,8 @@ impl eframe::App for RustyShotApp {
             .unwrap_or(self.last_native_pixels_per_point);
         if (native_ppp - self.last_native_pixels_per_point).abs() > 0.01 {
             self.last_native_pixels_per_point = native_ppp;
-            if self.mode != AppMode::RegionOverlay && cfg!(target_os = "windows") && self.hwnd != 0 {
-                self.pending_work_area_clamp = true;
-            }
             ctx.request_repaint();
             ctx.request_repaint_after(Duration::from_millis(60));
-        }
-        // Only clamp window into target monitor work area after user finishes dragging (prevents mid-drag window yank)
-        if self.pending_work_area_clamp {
-            if self.mode == AppMode::RegionOverlay || !cfg!(target_os = "windows") || self.hwnd == 0 {
-                self.pending_work_area_clamp = false;
-            } else if win32_is_left_mouse_down() {
-                ctx.request_repaint_after(Duration::from_millis(60));
-            } else {
-                self.pending_work_area_clamp = false;
-                win32_clamp_window_to_work_area(self.hwnd);
-                ctx.request_repaint();
-            }
         }
 
         // Guard against late WM_DPICHANGED / winit decoration-change resizes during RegionOverlay
@@ -4371,13 +4407,15 @@ impl eframe::App for RustyShotApp {
             ctx.request_repaint();
         }
 
-        // Sync shared flags for background hotkey thread
+        // Sync shared flags for background hotkey thread & Win32 DPI WndProc hook
+        let in_overlay = self.mode == AppMode::RegionOverlay;
+        win32_dpi_fix::set_overlay_active(in_overlay);
         self.hide_on_capture_flag
             .store(self.config.hide_window_on_capture, Ordering::Relaxed);
         self.hidden_in_tray_flag
             .store(self.window_hidden_in_tray, Ordering::Relaxed);
         self.in_overlay_flag
-            .store(self.mode == AppMode::RegionOverlay, Ordering::Relaxed);
+            .store(in_overlay, Ordering::Relaxed);
 
         // Apply any pre-captured screenshot taken cleanly while window was hidden
         let ready_capture = self

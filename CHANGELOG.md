@@ -2,6 +2,14 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.37] - 2026-12-08
+### Sửa triệt để lỗi kéo cửa sổ qua lại giữa 2 màn hình khác DPI & tối ưu bố cục Dashboard
+- **Khắc phục vòng lặp `WM_DPICHANGED` của `winit 0.30.13` trên Windows (`src/app.rs`):**
+  - Bổ sung Win32 `GWLP_WNDPROC` subclass (`win32_dpi_fix`) trên cửa sổ chính: giữ nguyên việc `winit` cập nhật `scale_factor` và gửi `ScaleFactorChanged` sang `egui`, nhưng chặn `WM_WINDOWPOSCHANGING` để áp đúng `suggested_rect` do Windows cung cấp (khi cửa sổ không Maximize và không ở chế độ `RegionOverlay`), đồng thời bỏ qua các `WM_DPICHANGED` lồng nhau để triệt tiêu hiện tượng nhảy/phình kích thước hoặc kẹt ranh giới khi kéo qua lại giữa 2 màn hình khác DPI (ví dụ `150% ↔ 100%`).
+  - Gỡ bỏ `win32_clamp_window_to_work_area` trong luồng kéo cửa sổ để không đấu vị trí/viền bóng DWM với Windows.
+- **Tối ưu bố cục Dashboard trên màn hình hẹp / DPI cao (`src/app.rs`):**
+  - Giữ thanh trên `rustyshot_topbar` căn phải chuẩn xác (không bọc `ScrollArea::horizontal` quanh `Layout::right_to_left`), bọc các tab `Capture`, `Tools`, `Upload` trong `ScrollArea::vertical` (không lồng `ScrollArea` với `render_history_list`), chuyển hàng nút sang `horizontal_wrapped`, và cho ô tìm kiếm lịch sử tự co theo chiều rộng khả dụng.
+
 ## [0.36] - 2026-12-06
 ### Cải thiện UX đa màn hình và DPI hỗn hợp
 - Hoãn kẹp cửa sổ Dashboard/Editor vào vùng làm việc cho tới khi thả chuột sau chuyển DPI; bỏ qua cửa sổ maximize để tránh tranh chấp vị trí với Windows.

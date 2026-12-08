@@ -18,7 +18,7 @@
   - **Chụp vùng chọn** (`PrtSc` / `Ctrl+Shift+S`): phủ 1:1 xuyên suốt toàn bộ các màn hình đang kết nối (kể cả màn hình rời tọa độ âm), chụp nền tức thì không lộ cửa sổ ứng dụng hay chớp trắng (`DWMWA_CLOAK`); tích hợp kính lúp phóng đại 11×11, thước căn dòng (crosshair), thanh công cụ nổi tự căn gọn theo từng màn hình, giữ `Shift` khóa tỉ lệ vuông, phím mũi tên tinh chỉnh `1px` / `10px`, 8 điểm kéo kích thước, tự động bắt khung cửa sổ khi rê chuột.
   - **Chụp toàn màn hình** (`Ctrl+Shift+F`), **chụp theo cửa sổ**, hẹn giờ chụp (`0s / 3s / 5s`).
   - Dán ảnh trực tiếp từ Clipboard (`Ctrl+V`) hoặc kéo thả file ảnh vào ứng dụng.
-  - Dashboard tự xuống hàng các thẻ thao tác khi cửa sổ hẹp; hỗ trợ Snap với kích thước tối thiểu `560×400`. Khi chuyển màn hình khác DPI, hoãn kẹp cửa sổ tới lúc thả chuột và không can thiệp cửa sổ maximize (cập nhật mã nguồn `v0.36`).
+  - Dashboard tự xuống hàng các thẻ thao tác khi cửa sổ hẹp; hỗ trợ Snap với kích thước tối thiểu `560×400`. Tích hợp cơ chế xử lý `WM_DPICHANGED` trực tiếp (`win32_dpi_fix`) giúp kéo cửa sổ qua lại giữa 2 màn hình khác DPI mượt mà, không phình/nhảy kích thước (`v0.37`).
 - **Quay màn hình (tích hợp sẵn MP4 H.264 & GIF — không cần FFmpeg ngoài):**
   - **Record Full** (`Ctrl+Shift+R`): quay toàn bộ màn hình chính.
   - **Record Region**: kéo chọn vùng bất kỳ trên màn hình để quay, hiển thị **4 đường viền đỏ mảnh** bao quanh vùng đang quay (bấm chuột xuyên qua hoàn toàn, không che nội dung).
