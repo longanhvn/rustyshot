@@ -2,6 +2,26 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.39] - 2026-12-20
+### Tối ưu hiệu năng mã hóa video/ảnh, tiết kiệm CPU/RAM nền & tăng độ tin cậy lưu trữ/mạng
+- **Quay MP4 H.264 zero-copy + SIMD (`src/recorder/mod.rs`):**
+  - Tái sử dụng 1 `YUVBuffer` (`yuv_scratch`) cấp phát sẵn và chuyển trực tiếp từ `RgbaSliceU8` qua `read_rgba8()`, loại bỏ vòng lặp copy RGBA→RGB và cấp phát buffer mới mỗi frame.
+  - Đổi `crop_optional` nhận ownership để quay toàn màn hình không còn clone nguyên ảnh mỗi frame.
+  - Thêm `impl Drop for RecordingHandle` để dừng luồng quay an toàn khi bị drop; tự xóa file MP4 rỗng nếu `finish()` lỗi.
+- **Tối ưu xuất JPEG & làm mờ vùng (`src/capture/mod.rs`):**
+  - Loại bỏ `img.clone()` nguyên buffer RGBA khi lưu JPEG, chuyển trực tiếp sang `RgbImage`.
+  - Chuyển `apply_blur_region` sang `image::imageops::fast_blur` để tăng tốc xử lý trên vùng che thông tin lớn.
+- **An toàn cấu hình & chống panic UTF-8 (`src/storage/mod.rs`):**
+  - `save_config` ghi atomic (`RustyShot.json.tmp` → `fs::rename`) để tránh hỏng file cấu hình khi mất điện/crash.
+  - `from_hex` kiểm tra `is_ascii()` và duyệt theo `as_bytes().chunks_exact(2)` để không bao giờ panic nếu file cấu hình chứa ký tự UTF-8 đa byte.
+- **Độ tin cậy SFTP/FTP (`src/uploader/mod.rs`):**
+  - `connect_tcp_with_timeout` thử lần lượt mọi địa chỉ IP từ DNS (hỗ trợ fallback IPv6 → IPv4).
+  - Đặt `sess.set_timeout(30_000)` cho phiên `ssh2` để không treo luồng upload khi rớt mạng.
+- **Giảm CPU/GPU idle, giải phóng RAM/VRAM & chống kẹt channel (`src/app.rs`):**
+  - Giới hạn timer `request_repaint_after(120ms)` cho GTK pump chỉ chạy trên Linux (`#[cfg(target_os = "linux")]`), giảm tài nguyên nền trên Windows/macOS.
+  - Giải phóng `working_image`, `working_texture`, `loupe_texture`, `working_monitors` khi thoát Overlay hoặc bấm Back từ Editor; bỏ clone ảnh dư thừa trong `finalize_captured_image`.
+  - Xử lý `TryRecvError::Disconnected` cho `save_rx`, `rec_stop_rx`, `upload_rx` và truyền lỗi lưu file sang `upload_tx` khi bật auto-upload để không kẹt trạng thái `"Uploading..."`.
+
 ## [0.38] - 2026-12-20
 ### Tối ưu hiệu năng, ổn định trạng thái & hoàn thiện phím tắt sau rà soát QC/QA
 - **Sửa lỗi & chống kẹt trạng thái (`src/app.rs`):**

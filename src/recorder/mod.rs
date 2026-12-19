@@ -6,7 +6,7 @@ use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
 use mp4::{AvcConfig, Bytes, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, TrackType};
 use openh264::encoder::{Encoder, EncoderConfig, FrameRate};
-use openh264::formats::{RgbSliceU8, YUVBuffer};
+use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -82,6 +82,12 @@ impl RecordingHandle {
     }
 }
 
+impl Drop for RecordingHandle {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
 /// If the recording region fits cleanly inside one monitor (or recording primary fullscreen),
 /// return `(monitor_x, monitor_y, local_region)` so each frame captures only that single monitor.
 fn resolve_single_monitor_target(
@@ -121,10 +127,10 @@ fn capture_frame_fast(
     if let Some((mx, my, local_reg)) = single_target
         && let Ok(img) = capture_single_monitor_at(mx, my)
     {
-        return Ok(crop_optional(&img, local_reg));
+        return Ok(crop_optional(img, local_reg));
     }
     let cap = capture_all_monitors_composite()?;
-    Ok(crop_optional(&cap.image, region))
+    Ok(crop_optional(cap.image, region))
 }
 
 pub fn start_recording(
@@ -140,7 +146,7 @@ pub fn start_recording(
     let origin = (first_cap.origin_x, first_cap.origin_y);
     let monitors = first_cap.monitors.clone();
     let single_target = resolve_single_monitor_target(&first_cap.monitors, region);
-    let first_img = crop_optional(&first_cap.image, region);
+    let first_img = crop_optional(first_cap.image, region);
     let raw_w = first_img.width().max(2);
     let raw_h = first_img.height().max(2);
     // H.264 YUV420p requires even dimensions
@@ -192,7 +198,10 @@ pub fn start_recording(
                         thread::sleep(interval - spent);
                     }
                 }
-                mp4_rec.finish()?;
+                if let Err(e) = mp4_rec.finish() {
+                    let _ = std::fs::remove_file(&out_bg);
+                    return Err(e);
+                }
             }
             VideoFormatChoice::Gif => {
                 let file = File::create(&out_bg)
@@ -277,10 +286,10 @@ pub fn start_recording(
     })
 }
 
-fn crop_optional(img: &RgbaImage, region: Option<[u32; 4]>) -> RgbaImage {
+fn crop_optional(img: RgbaImage, region: Option<[u32; 4]>) -> RgbaImage {
     match region {
-        Some([x, y, w, h]) => crop_rgba_image(img, x, y, w, h),
-        None => img.clone(),
+        Some([x, y, w, h]) => crop_rgba_image(&img, x, y, w, h),
+        None => img,
     }
 }
 
@@ -291,11 +300,13 @@ struct BuiltInMp4Writer<W: Write + Seek> {
     width: u32,
     height: u32,
     pts_ms: u64,
-    rgb_scratch: Vec<u8>,
+    yuv_scratch: YUVBuffer,
 }
 
 impl<W: Write + Seek> BuiltInMp4Writer<W> {
     fn new(writer: W, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        let width = (width & !1).max(2);
+        let height = (height & !1).max(2);
         let bps = ((width as u64 * height as u64 * fps as u64) / 12).clamp(2_000_000, 14_000_000)
             as u32;
         let cfg = EncoderConfig::new()
@@ -312,7 +323,7 @@ impl<W: Write + Seek> BuiltInMp4Writer<W> {
             width,
             height,
             pts_ms: 0,
-            rgb_scratch: Vec::with_capacity((width * height * 3) as usize),
+            yuv_scratch: YUVBuffer::new(width as usize, height as usize),
         })
     }
 
@@ -330,23 +341,14 @@ impl<W: Write + Seek> BuiltInMp4Writer<W> {
             &normalized
         };
 
-        self.rgb_scratch.clear();
-        for px in src.as_raw().chunks_exact(4) {
-            if let [r, g, b, _] = *px {
-                self.rgb_scratch.push(r);
-                self.rgb_scratch.push(g);
-                self.rgb_scratch.push(b);
-            }
-        }
-
-        let rgb_slice = RgbSliceU8::new(
-            &self.rgb_scratch,
+        let rgba_slice = RgbaSliceU8::new(
+            src.as_raw(),
             (self.width as usize, self.height as usize),
         );
-        let yuv = YUVBuffer::from_rgb_source(rgb_slice);
+        self.yuv_scratch.read_rgba8(rgba_slice);
         let bitstream = self
             .encoder
-            .encode(&yuv)
+            .encode(&self.yuv_scratch)
             .map_err(|e| format!("H.264 encode failed: {e}"))?;
         let annex_b = bitstream.to_vec();
 
@@ -497,5 +499,12 @@ mod tests {
         let out = mp4_writer.into_writer().into_inner();
         assert!(out.len() > 200);
         assert_eq!(&out[4..8], b"ftyp");
+    }
+
+    #[test]
+    fn test_builtin_mp4_finish_without_frames_errors() {
+        let buf = Cursor::new(Vec::new());
+        let rec = BuiltInMp4Writer::new(buf, 64, 64, 15).expect("encoder init");
+        assert!(rec.finish().is_err());
     }
 }

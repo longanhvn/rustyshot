@@ -80,16 +80,30 @@ fn build_rustls_config(ignore_tls_errors: bool) -> Result<ClientConfig, String> 
 
 fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let addr = format!("{host}:{port}");
-    let sock_addr = addr
+    let addrs: Vec<_> = addr
         .to_socket_addrs()
         .map_err(|e| format!("Cannot resolve {addr}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("No IP address found for {addr}"))?;
-    let stream = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| format!("Connect to {addr} failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    Ok(stream)
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("No IP address found for {addr}"));
+    }
+    let mut last_err = None;
+    for sock_addr in addrs {
+        match TcpStream::connect_timeout(&sock_addr, timeout) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(format!(
+        "Connect to {addr} failed: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
 }
 
 fn connect_and_login_ftp(cfg: &FtpConfig) -> Result<RustlsFtpStream, String> {
@@ -168,6 +182,7 @@ fn connect_sftp(cfg: &FtpConfig) -> Result<(Session, ssh2::Sftp), String> {
     let tcp = connect_tcp_with_timeout(host, port, Duration::from_secs(10))?;
 
     let mut sess = Session::new().map_err(|e| format!("SSH session init failed: {e}"))?;
+    sess.set_timeout(30_000);
     sess.set_tcp_stream(tcp);
     sess.handshake()
         .map_err(|e| format!("SSH handshake with {host}:{port} failed: {e}"))?;

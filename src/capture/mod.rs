@@ -1,6 +1,6 @@
 use crate::storage::ImageFormatChoice;
 use arboard::{Clipboard, ImageData};
-use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
+use image::{ImageBuffer, Rgba, RgbaImage};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::BufWriter;
@@ -304,7 +304,16 @@ pub fn save_image_to_file(
                 .map_err(|e| format!("Failed to save PNG: {e}"))
         }
         ImageFormatChoice::Jpeg => {
-            let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+            let mut rgb_raw = Vec::with_capacity((img.width() * img.height() * 3) as usize);
+            for px in img.as_raw().chunks_exact(4) {
+                if let [r, g, b, _] = *px {
+                    rgb_raw.push(r);
+                    rgb_raw.push(g);
+                    rgb_raw.push(b);
+                }
+            }
+            let rgb = image::RgbImage::from_raw(img.width(), img.height(), rgb_raw)
+                .ok_or_else(|| "Failed to build RGB buffer for JPEG".to_string())?;
             let file = File::create(path).map_err(|e| format!("Failed to create JPEG file: {e}"))?;
             let writer = BufWriter::new(file);
             let mut encoder =
@@ -409,7 +418,7 @@ pub fn apply_blur_region(img: &mut RgbaImage, rx: u32, ry: u32, rw: u32, rh: u32
     }
     let sub = crop_rgba_image(img, x0, y0, x1 - x0, y1 - y0);
     let sigma = (radius.max(2) as f32) * 1.4;
-    let blurred = image::imageops::blur(&sub, sigma);
+    let blurred = image::imageops::fast_blur(&sub, sigma);
     image::imageops::replace(img, &blurred, x0 as i64, y0 as i64);
 }
 
@@ -438,5 +447,22 @@ mod tests {
         assert_eq!(img.get_pixel(7, 7).0, [100, 100, 100, 255]);
         // Untouched outside region
         assert_ne!(img.get_pixel(15, 15).0, [100, 100, 100, 255]);
+    }
+
+    #[test]
+    fn test_fast_blur_and_jpeg_save() {
+        let mut img: RgbaImage = ImageBuffer::from_pixel(32, 32, Rgba([10, 20, 30, 255]));
+        for y in 8..24 {
+            for x in 8..24 {
+                img.put_pixel(x, y, Rgba([240, 240, 240, 255]));
+            }
+        }
+        apply_blur_region(&mut img, 4, 4, 24, 24, 4);
+        assert_eq!(img.dimensions(), (32, 32));
+        let path = std::env::temp_dir().join("rustyshot_test_jpeg_opt.jpg");
+        let _ = std::fs::remove_file(&path);
+        save_image_to_file(&img, &path, ImageFormatChoice::Jpeg, 85).expect("save jpeg");
+        assert!(std::fs::metadata(&path).expect("meta").len() > 100);
+        let _ = std::fs::remove_file(&path);
     }
 }

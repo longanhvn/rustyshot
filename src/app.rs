@@ -611,6 +611,7 @@ struct PinnedShot {
 pub struct RustyShotApp {
     storage: StorageManager,
     config: RustyShotConfig,
+    #[allow(dead_code)]
     tray: Option<TrayController>,
     hotkeys: Option<HotkeyController>,
     hotkey_status: String,
@@ -1344,6 +1345,11 @@ impl RustyShotApp {
         self.in_progress_item = None;
         self.pending_text_pos = None;
         self.pending_region_record = false;
+        self.working_image = None;
+        self.working_texture = None;
+        self.working_monitors.clear();
+        self.loupe_texture = None;
+        self.last_loupe_pixel = None;
         self.restore_window_visibility_after_capture(ctx);
     }
 
@@ -1393,6 +1399,10 @@ impl RustyShotApp {
                 Err(e) => notes.push(format!("Clipboard error: {e}")),
             }
         }
+        let img_w = img.width();
+        let img_h = img.height();
+        let mut img_opt = Some(img);
+        let needs_img_after_save = self.config.after_capture_auto_pin || open_editor_after;
         let trigger_auto_upload = self.config.ftp.enabled && self.config.ftp.auto_upload;
         if self.config.auto_save_file {
             match StorageManager::build_output_path(&self.config.save_dir, self.config.format) {
@@ -1402,42 +1412,57 @@ impl RustyShotApp {
                         p.file_name().unwrap_or_default().to_string_lossy()
                     ));
                     saved_path = Some(p.clone());
-                    let img_bg = img.clone();
-                    let fmt = self.config.format;
-                    let jq = self.config.jpeg_quality;
-                    let ftp_cfg = self.config.ftp.clone();
-                    let ctx_bg = ctx.clone();
-                    let (tx, rx) = mpsc::channel();
-                    self.save_rx = Some(rx);
-                    let upload_tx = if trigger_auto_upload && !ftp_cfg.host.trim().is_empty() {
-                        let (utx, urx) = mpsc::channel();
-                        self.upload_rx = Some(urx);
-                        let filename = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("file")
-                            .to_string();
-                        self.upload_banner = Some(UploadBannerState::Uploading {
-                            filename,
-                            path: p.clone(),
-                        });
-                        Some(utx)
+                    let img_bg = if needs_img_after_save {
+                        img_opt.clone()
                     } else {
-                        None
+                        img_opt.take()
                     };
-                    std::thread::spawn(move || {
-                        let res = save_image_to_file(&img_bg, &p, fmt, jq).map(|()| p);
-                        let mut uploaded_in_bg = false;
-                        if let Ok(ref saved_file) = res
-                            && let Some(utx) = upload_tx
+                    if let Some(img_bg) = img_bg {
+                        let fmt = self.config.format;
+                        let jq = self.config.jpeg_quality;
+                        let ftp_cfg = self.config.ftp.clone();
+                        let ctx_bg = ctx.clone();
+                        let (tx, rx) = mpsc::channel();
+                        self.save_rx = Some(rx);
+                        let upload_tx = if trigger_auto_upload
+                            && !ftp_cfg.host.trim().is_empty()
+                            && self.upload_rx.is_none()
                         {
-                            uploaded_in_bg = true;
-                            let up_res = run_background_upload(saved_file, &ftp_cfg);
-                            let _ = utx.send(up_res);
-                        }
-                        let _ = tx.send((res, trigger_auto_upload && !uploaded_in_bg));
-                        ctx_bg.request_repaint();
-                    });
+                            let (utx, urx) = mpsc::channel();
+                            self.upload_rx = Some(urx);
+                            let filename = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            self.upload_banner = Some(UploadBannerState::Uploading {
+                                filename,
+                                path: p.clone(),
+                            });
+                            Some(utx)
+                        } else {
+                            None
+                        };
+                        std::thread::spawn(move || {
+                            let res = save_image_to_file(&img_bg, &p, fmt, jq).map(|()| p);
+                            let mut uploaded_in_bg = false;
+                            match (&res, upload_tx) {
+                                (Ok(saved_file), Some(utx)) => {
+                                    uploaded_in_bg = true;
+                                    let up_res = run_background_upload(saved_file, &ftp_cfg);
+                                    let _ = utx.send(up_res);
+                                }
+                                (Err(save_err), Some(utx)) => {
+                                    let _ = utx.send(Err(format!(
+                                        "Upload skipped (save failed: {save_err})"
+                                    )));
+                                }
+                                _ => {}
+                            }
+                            let _ = tx.send((res, trigger_auto_upload && !uploaded_in_bg));
+                            ctx_bg.request_repaint();
+                        });
+                    }
                 }
                 Err(e) => notes.push(format!("Save error: {e}")),
             }
@@ -1446,8 +1471,8 @@ impl RustyShotApp {
         let record = CaptureRecord {
             id: Local::now().format("%Y%m%d%H%M%S%3f").to_string(),
             timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            width: img.width(),
-            height: img.height(),
+            width: img_w,
+            height: img_h,
             file_path: saved_path,
             mode: mode_label.to_string(),
             uploaded_url: None,
@@ -1456,12 +1481,20 @@ impl RustyShotApp {
         self.config.recent_captures.truncate(24);
         let _ = self.storage.save_config(&self.config);
 
-        if self.config.after_capture_auto_pin {
-            self.pin_image(img.clone());
+        if self.config.after_capture_auto_pin
+            && let Some(pin_img) = if open_editor_after {
+                img_opt.clone()
+            } else {
+                img_opt.take()
+            }
+        {
+            self.pin_image(pin_img);
         }
 
-        if open_editor_after {
-            self.open_in_editor(ctx, img);
+        if open_editor_after
+            && let Some(ed_img) = img_opt.take()
+        {
+            self.open_in_editor(ctx, ed_img);
         } else {
             self.exit_overlay_to_dashboard(ctx);
         }
@@ -4321,6 +4354,12 @@ impl RustyShotApp {
 
         if go_back {
             self.mode = AppMode::Dashboard;
+            self.working_image = None;
+            self.working_texture = None;
+            self.in_progress_item = None;
+            self.editor_crop_rect = None;
+            self.editor_crop_anchor = None;
+            self.pending_text_pos = None;
         } else if do_pin
             && let Some(ref base) = self.working_image
         {
@@ -4442,7 +4481,8 @@ impl eframe::App for RustyShotApp {
         for action in queued {
             self.trigger_capture(ctx, action);
         }
-        if self.tray.is_some() || self.hotkeys.is_some() {
+        #[cfg(target_os = "linux")]
+        if self.tray.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
@@ -4468,25 +4508,30 @@ impl eframe::App for RustyShotApp {
         }
 
         // Poll async image save
-        if self.save_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(40));
-        }
-        if let Some(ref rx) = self.save_rx
-            && let Ok((res, trigger_upload)) = rx.try_recv()
-        {
-            self.save_rx = None;
-            match res {
-                Ok(p) => {
-                    self.set_toast(format!(
-                        "Saved {}",
-                        p.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    if trigger_upload {
-                        self.spawn_ftp_upload(p);
+        let save_poll = self.save_rx.as_ref().map(|rx| rx.try_recv());
+        match save_poll {
+            Some(Ok((res, trigger_upload))) => {
+                self.save_rx = None;
+                match res {
+                    Ok(p) => {
+                        self.set_toast(format!(
+                            "Saved {}",
+                            p.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                        if trigger_upload {
+                            self.spawn_ftp_upload(p);
+                        }
                     }
+                    Err(e) => self.set_toast(format!("Save error: {e}")),
                 }
-                Err(e) => self.set_toast(format!("Save error: {e}")),
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.save_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
+            None => {}
         }
 
         // Poll delayed recording start (after dashboard/overlay finishes hiding)
@@ -4505,88 +4550,103 @@ impl eframe::App for RustyShotApp {
         }
 
         // Poll async recording finalization
-        if self.rec_stop_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
-        if let Some(ref rx) = self.rec_stop_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.rec_stop_rx = None;
-            let discard = self.rec_discard_on_stop;
-            self.rec_discard_on_stop = false;
-            self.restore_window_after_recording(ctx);
-            match res {
-                Ok(r) => {
-                    if discard {
-                        let _ = std::fs::remove_file(&r.path);
-                        self.set_toast("Recording discarded");
-                    } else {
-                        let record = CaptureRecord {
-                            id: Local::now().format("%Y%m%d%H%M%S%3f").to_string(),
-                            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                            width: r.width,
-                            height: r.height,
-                            file_path: Some(r.path.clone()),
-                            mode: format!("Video ({})", r.format.extension().to_uppercase()),
-                            uploaded_url: None,
-                        };
-                        self.config.recent_captures.insert(0, record);
-                        self.config.recent_captures.truncate(24);
-                        let _ = self.storage.save_config(&self.config);
-                        self.set_toast(format!(
-                            "Saved {} ({} frames)",
-                            r.path.file_name().unwrap_or_default().to_string_lossy(),
-                            r.frames
-                        ));
-                        if self.config.ftp.enabled && self.config.ftp.auto_upload {
-                            self.spawn_ftp_upload(r.path);
+        let rec_poll = self.rec_stop_rx.as_ref().map(|rx| rx.try_recv());
+        match rec_poll {
+            Some(Ok(res)) => {
+                self.rec_stop_rx = None;
+                let discard = self.rec_discard_on_stop;
+                self.rec_discard_on_stop = false;
+                self.restore_window_after_recording(ctx);
+                match res {
+                    Ok(r) => {
+                        if discard {
+                            let _ = std::fs::remove_file(&r.path);
+                            self.set_toast("Recording discarded");
+                        } else {
+                            let record = CaptureRecord {
+                                id: Local::now().format("%Y%m%d%H%M%S%3f").to_string(),
+                                timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                                width: r.width,
+                                height: r.height,
+                                file_path: Some(r.path.clone()),
+                                mode: format!("Video ({})", r.format.extension().to_uppercase()),
+                                uploaded_url: None,
+                            };
+                            self.config.recent_captures.insert(0, record);
+                            self.config.recent_captures.truncate(24);
+                            let _ = self.storage.save_config(&self.config);
+                            self.set_toast(format!(
+                                "Saved {} ({} frames)",
+                                r.path.file_name().unwrap_or_default().to_string_lossy(),
+                                r.frames
+                            ));
+                            if self.config.ftp.enabled && self.config.ftp.auto_upload {
+                                self.spawn_ftp_upload(r.path);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !discard {
+                            self.set_toast(format!("Recording failed: {e}"));
                         }
                     }
                 }
-                Err(e) => {
-                    if !discard {
-                        self.set_toast(format!("Recording failed: {e}"));
-                    }
-                }
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.rec_stop_rx = None;
+                self.rec_discard_on_stop = false;
+                self.restore_window_after_recording(ctx);
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            None => {}
         }
 
         // Poll background FTP upload / test results
-        if self.upload_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if let Some(ref rx) = self.upload_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.upload_rx = None;
-            match res {
-                Ok((msg, maybe_url, maybe_path)) => {
-                    if let Some(ref url) = maybe_url
-                        && let Some(ref p) = maybe_path
-                        && let Some(rec) = self
-                            .config
-                            .recent_captures
-                            .iter_mut()
-                            .find(|r| r.file_path.as_ref() == Some(p))
-                    {
-                        rec.uploaded_url = Some(url.clone());
-                        let _ = self.storage.save_config(&self.config);
+        let upload_poll = self.upload_rx.as_ref().map(|rx| rx.try_recv());
+        match upload_poll {
+            Some(Ok(res)) => {
+                self.upload_rx = None;
+                match res {
+                    Ok((msg, maybe_url, maybe_path)) => {
+                        if let Some(ref url) = maybe_url
+                            && let Some(ref p) = maybe_path
+                            && let Some(rec) = self
+                                .config
+                                .recent_captures
+                                .iter_mut()
+                                .find(|r| r.file_path.as_ref() == Some(p))
+                        {
+                            rec.uploaded_url = Some(url.clone());
+                            let _ = self.storage.save_config(&self.config);
+                        }
+                        if maybe_path.is_some() {
+                            self.upload_banner = Some(UploadBannerState::Success {
+                                message: msg.clone(),
+                                url: maybe_url,
+                            });
+                        }
+                        self.ftp_test_status = Some(msg.clone());
+                        self.set_toast(msg);
                     }
-                    if maybe_path.is_some() {
-                        self.upload_banner = Some(UploadBannerState::Success {
-                            message: msg.clone(),
-                            url: maybe_url,
-                        });
+                    Err(err) => {
+                        self.upload_banner = Some(UploadBannerState::Error(err.clone()));
+                        self.ftp_test_status = Some(err.clone());
+                        self.set_toast(err);
                     }
-                    self.ftp_test_status = Some(msg.clone());
-                    self.set_toast(msg);
-                }
-                Err(err) => {
-                    self.upload_banner = Some(UploadBannerState::Error(err.clone()));
-                    self.ftp_test_status = Some(err.clone());
-                    self.set_toast(err);
                 }
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.upload_rx = None;
+                if matches!(self.upload_banner, Some(UploadBannerState::Uploading { .. })) {
+                    self.upload_banner = None;
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            None => {}
         }
 
         // Execute delayed capture once window has minimized / countdown elapsed

@@ -274,6 +274,11 @@ impl StorageManager {
         }
         let json = serde_json::to_string_pretty(&to_save)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
+        let tmp_path = self.config_path.with_extension("json.tmp");
+        if fs::write(&tmp_path, &json).is_ok() && fs::rename(&tmp_path, &self.config_path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
         fs::write(&self.config_path, json).map_err(|e| format!("Failed to write config: {e}"))
     }
 
@@ -338,12 +343,13 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16).ok()?;
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).ok()?;
+        let byte = u8::from_str_radix(s, 16).ok()?;
         out.push(byte);
     }
     Some(out)
@@ -409,6 +415,10 @@ mod tests {
         assert!(!enc.contains(secret));
         let dec = decrypt_secret(&enc).expect("decrypt");
         assert_eq!(dec, secret);
+        // Malformed UTF-8 / non-hex must return None without panicking
+        assert!(from_hex("áé").is_none());
+        assert!(from_hex("zz").is_none());
+        assert!(decrypt_secret("enc:v1:áé:îô").is_none());
     }
 
     #[test]
