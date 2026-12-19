@@ -601,7 +601,7 @@ enum UploadBannerState {
 
 struct PinnedShot {
     id: ViewportId,
-    image: RgbaImage,
+    image: Arc<RgbaImage>,
     texture: Option<TextureHandle>,
     close_flag: Arc<AtomicBool>,
     zoom_bits: Arc<std::sync::atomic::AtomicU32>,
@@ -947,16 +947,18 @@ impl RustyShotApp {
                 if self.mode == AppMode::RegionOverlay {
                     return;
                 }
-                if action == TrayAction::RecordRegion {
-                    if self.active_recording.is_some()
-                        || self.pending_record_start.is_some()
-                        || self.rec_stop_rx.is_some()
-                    {
-                        self.set_toast("Recording already in progress");
-                        return;
-                    }
-                    self.pending_region_record = true;
+                if cfg!(target_os = "windows") && self.capture_in_flight.load(Ordering::SeqCst) {
+                    return;
                 }
+                if action == TrayAction::RecordRegion
+                    && (self.active_recording.is_some()
+                        || self.pending_record_start.is_some()
+                        || self.rec_stop_rx.is_some())
+                {
+                    self.set_toast("Recording already in progress");
+                    return;
+                }
+                self.pending_region_record = action == TrayAction::RecordRegion;
                 self.overlay_color_picker_only = action == TrayAction::ColorPicker;
                 let extra_ms = self.capture_delay_secs * 1000;
                 if cfg!(target_os = "windows") {
@@ -1067,9 +1069,7 @@ impl RustyShotApp {
     ) {
         match action {
             TrayAction::CaptureRegion | TrayAction::RecordRegion | TrayAction::ColorPicker => {
-                if action == TrayAction::RecordRegion {
-                    self.pending_region_record = true;
-                }
+                self.pending_region_record = action == TrayAction::RecordRegion;
                 self.overlay_color_picker_only = action == TrayAction::ColorPicker;
                 self.window_list = windows;
                 self.last_loupe_pixel = None;
@@ -1123,6 +1123,8 @@ impl RustyShotApp {
                         }
                     }
                     Err(e) => {
+                        self.pending_region_record = false;
+                        self.overlay_color_picker_only = false;
                         self.restore_window_visibility_after_capture(ctx);
                         self.set_toast(format!("Capture failed: {e}"));
                     }
@@ -1153,7 +1155,7 @@ impl RustyShotApp {
         self.next_pin_id += 1;
         self.pinned_shots.push(PinnedShot {
             id,
-            image: img,
+            image: Arc::new(img),
             texture: None,
             close_flag: Arc::new(AtomicBool::new(false)),
             zoom_bits: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
@@ -1179,7 +1181,7 @@ impl RustyShotApp {
             let Some(tex) = pin.texture.clone() else {
                 continue;
             };
-            let img_copy = pin.image.clone();
+            let img_copy = Arc::clone(&pin.image);
             let close_flag = Arc::clone(&pin.close_flag);
             let zoom_bits = Arc::clone(&pin.zoom_bits);
             let opacity_bits = Arc::clone(&pin.opacity_bits);
@@ -1579,6 +1581,10 @@ impl RustyShotApp {
     }
 
     fn spawn_ftp_upload(&mut self, path: PathBuf) {
+        if self.upload_rx.is_some() {
+            self.set_toast("Upload already in progress");
+            return;
+        }
         let ftp_cfg = self.config.ftp.clone();
         if ftp_cfg.host.trim().is_empty() {
             let err = "FTP host is not configured in Settings".to_string();
@@ -1704,14 +1710,26 @@ impl RustyShotApp {
                         // Use each child viewport's actual monitor DPI (fctx.pixels_per_point())
                         // so mixed-DPI monitors (e.g. 150% + 100%) never shift or scale the border.
                         let fppp = fctx.pixels_per_point().max(1.0);
-                        fctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
-                            pex / fppp,
-                            pey / fppp,
-                        )));
-                        fctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
-                            (pew / fppp).max(1.0),
-                            (peh / fppp).max(1.0),
-                        )));
+                        let ppp_id = egui::Id::new("rustyshot_rec_edge_ppp");
+                        let needs_bounds = fctx.data_mut(|d| {
+                            let prev = d.get_temp::<f32>(ppp_id);
+                            if prev.is_none_or(|p| (p - fppp).abs() > 0.005) {
+                                d.insert_temp(ppp_id, fppp);
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if needs_bounds {
+                            fctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(
+                                pex / fppp,
+                                pey / fppp,
+                            )));
+                            fctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                                (pew / fppp).max(1.0),
+                                (peh / fppp).max(1.0),
+                            )));
+                        }
                         egui::CentralPanel::default()
                             .frame(egui::Frame::none().fill(Color32::from_rgb(239, 68, 68)))
                             .show(fctx, |_ui| {});
@@ -3091,29 +3109,6 @@ impl RustyShotApp {
                 }
                 return;
             }
-            // Arrow keys nudge selection 1px (Shift+Arrow: 10px) for pixel-perfect framing
-            if let Some(sel) = self.selection_rect
-                && let Some(ref raw_img) = self.working_image
-            {
-                let step = if ctx.input(|i| i.modifiers.shift) { 10.0 } else { 1.0 };
-                let (mut dx, mut dy) = (0.0_f32, 0.0_f32);
-                ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowLeft) { dx -= step; }
-                    if i.key_pressed(Key::ArrowRight) { dx += step; }
-                    if i.key_pressed(Key::ArrowUp) { dy -= step; }
-                    if i.key_pressed(Key::ArrowDown) { dy += step; }
-                });
-                if dx != 0.0 || dy != 0.0 {
-                    let max_x = raw_img.width() as f32;
-                    let max_y = raw_img.height() as f32;
-                    let mut moved = sel.translate(vec2(dx, dy));
-                    if moved.min.x < 0.0 { moved = moved.translate(vec2(-moved.min.x, 0.0)); }
-                    if moved.max.x > max_x { moved = moved.translate(vec2(max_x - moved.max.x, 0.0)); }
-                    if moved.min.y < 0.0 { moved = moved.translate(vec2(0.0, -moved.min.y)); }
-                    if moved.max.y > max_y { moved = moved.translate(vec2(0.0, max_y - moved.max.y)); }
-                    self.selection_rect = Some(moved);
-                }
-            }
             if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Z)) {
                 self.history.undo();
             }
@@ -3968,7 +3963,14 @@ impl RustyShotApp {
                 } else if ctrl && i.key_pressed(Key::C) {
                     do_copy = true;
                 } else if i.key_pressed(Key::Escape) {
-                    go_back = true;
+                    if self.in_progress_item.is_some() {
+                        self.in_progress_item = None;
+                    } else if self.editor_crop_rect.is_some() {
+                        self.editor_crop_rect = None;
+                        self.editor_crop_anchor = None;
+                    } else {
+                        go_back = true;
+                    }
                 } else if !ctrl && !i.modifiers.alt {
                     let tools = [
                         (Key::Num1, ToolKind::Select),
@@ -3980,6 +3982,7 @@ impl RustyShotApp {
                         (Key::Num7, ToolKind::StepBadge),
                         (Key::Num8, ToolKind::Text),
                         (Key::Num9, ToolKind::Pixelate),
+                        (Key::Num0, ToolKind::Blur),
                     ];
                     for (k, tool) in tools {
                         if i.key_pressed(k) {
@@ -4450,6 +4453,15 @@ impl eframe::App for RustyShotApp {
                 let tex = Self::rgba_to_texture(ctx, &format!("thumb_{id}"), &thumb);
                 self.thumb_cache.insert(id, tex);
             }
+        }
+        if self.thumb_cache.len() > 32 {
+            let valid_ids: HashSet<&str> = self
+                .config
+                .recent_captures
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect();
+            self.thumb_cache.retain(|k, _| valid_ids.contains(k.as_str()));
         }
         if !self.thumb_loading.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(60));

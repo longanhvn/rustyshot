@@ -2,6 +2,20 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.38] - 2026-12-20
+### Tối ưu hiệu năng, ổn định trạng thái & hoàn thiện phím tắt sau rà soát QC/QA
+- **Sửa lỗi & chống kẹt trạng thái (`src/app.rs`):**
+  - Xóa block dịch vùng chọn bằng phím mũi tên bị trùng lặp trong `render_region_overlay` (trước đây mỗi lần bấm mũi tên dịch 2px hoặc 20px khi giữ `Shift`).
+  - Reset `pending_region_record` và `overlay_color_picker_only` khi chụp thất bại hoặc chuyển sang chế độ chụp khác; chặn thay đổi cờ khi `capture_in_flight` đang chạy trên Windows.
+  - Chặn gọi `spawn_ftp_upload` chồng chéo khi đang có luồng upload chạy ngầm (`upload_rx.is_some()`).
+- **Tối ưu bộ nhớ & tần suất cập nhật Win32 (`src/app.rs`):**
+  - Đổi `PinnedShot.image` sang `Arc<RgbaImage>` và dùng `Arc::clone` trong `render_pinned_viewports` để tránh sao chép toàn bộ buffer ảnh mỗi frame.
+  - 4 viewport viền đỏ quay màn hình (`rustyshot_rec_edge_*`) chỉ gửi `OuterPosition`/`InnerSize` khi khởi tạo hoặc khi `pixels_per_point` thay đổi, loại bỏ spam `SetWindowPos` mỗi frame.
+  - Tự động cắt tỉa `thumb_cache` theo danh sách `recent_captures` khi vượt quá 32 mục.
+- **Hoàn thiện phím tắt Editor & an toàn xuất MP4 (`src/app.rs`, `src/recorder/mod.rs`):**
+  - Bổ sung phím `0` cho công cụ `Blur` trong Editor; phím `Esc` ưu tiên hủy nét đang vẽ hoặc vùng Crop trước khi thoát về Dashboard.
+  - `BuiltInMp4Writer::finish` trả về lỗi rõ ràng khi chưa có frame nào được mã hóa thay vì tạo file MP4 rỗng.
+
 ## [0.37] - 2026-12-08
 ### Sửa triệt để lỗi kéo cửa sổ qua lại giữa 2 màn hình khác DPI & tối ưu bố cục Dashboard
 - **Khắc phục vòng lặp `WM_DPICHANGED` của `winit 0.30.13` trên Windows (`src/app.rs`):**

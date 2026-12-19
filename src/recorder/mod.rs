@@ -438,8 +438,10 @@ impl<W: Write + Seek> BuiltInMp4Writer<W> {
             mp4_writer
                 .write_end()
                 .map_err(|e| format!("MP4 finalize failed: {e}"))?;
+            Ok(())
+        } else {
+            Err("No video frames were encoded".to_string())
         }
-        Ok(())
     }
 }
 
