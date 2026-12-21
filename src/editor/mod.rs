@@ -304,6 +304,9 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
         let (Some(&p0), Some(&p1)) = (item.points.first(), item.points.last()) else {
             continue;
         };
+        if !p0[0].is_finite() || !p0[1].is_finite() || !p1[0].is_finite() || !p1[1].is_finite() {
+            continue;
+        }
         let min_x = p0[0].min(p1[0]).max(0.0) as u32;
         let min_y = p0[1].min(p1[1]).max(0.0) as u32;
         let max_x = p0[0].max(p1[0]).max(0.0) as u32;
@@ -430,7 +433,11 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
 }
 
 fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, src: Rgba<u8>) {
-    if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+    if src.0[3] == 0 || x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+        return;
+    }
+    if src.0[3] == 255 {
+        img.put_pixel(x as u32, y as u32, src);
         return;
     }
     let dst = img.get_pixel(x as u32, y as u32).0;
@@ -477,7 +484,13 @@ fn draw_circle_outline(
 ) {
     let w = img.width() as i32;
     let h = img.height() as i32;
-    if w <= 0 || h <= 0 || !cx.is_finite() || !cy.is_finite() || !r.is_finite() {
+    if w <= 0
+        || h <= 0
+        || !cx.is_finite()
+        || !cy.is_finite()
+        || !r.is_finite()
+        || !thickness.is_finite()
+    {
         return;
     }
     let min_x = ((cx - r - thickness - 1.0).floor() as i32).max(0);
@@ -497,14 +510,25 @@ fn draw_circle_outline(
 }
 
 fn draw_thick_line(img: &mut RgbaImage, a: [f32; 2], b: [f32; 2], radius: f32, col: Rgba<u8>) {
+    if !a[0].is_finite()
+        || !a[1].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+        || !radius.is_finite()
+    {
+        return;
+    }
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let len = (dx * dx + dy * dy).sqrt();
+    if !len.is_finite() {
+        return;
+    }
     if len < 0.001 {
         draw_filled_circle(img, a[0], a[1], radius, col);
         return;
     }
-    let steps = (len * 1.5).ceil().max(1.0) as i32;
+    let steps = (len * 1.5).ceil().clamp(1.0, 32_768.0) as i32;
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
         let px = a[0] + dx * t;
@@ -514,10 +538,18 @@ fn draw_thick_line(img: &mut RgbaImage, a: [f32; 2], b: [f32; 2], radius: f32, c
 }
 
 fn draw_arrow_head_img(img: &mut RgbaImage, a: [f32; 2], b: [f32; 2], width: f32, col: Rgba<u8>) {
+    if !a[0].is_finite()
+        || !a[1].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+        || !width.is_finite()
+    {
+        return;
+    }
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let len = (dx * dx + dy * dy).sqrt();
-    if len < 2.0 {
+    if !len.is_finite() || len < 2.0 {
         return;
     }
     let ux = dx / len;

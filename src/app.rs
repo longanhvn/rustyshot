@@ -14,7 +14,7 @@ use crate::storage::{
     VideoFormatChoice, tr,
 };
 use crate::tray::{
-    HotkeyController, TrayAction, TrayController, poll_background_tray_and_hotkeys,
+    HotkeyController, TrayAction, TrayController, install_event_handlers,
 };
 use crate::uploader::{test_ftp_connection, upload_file_to_ftp};
 use chrono::Local;
@@ -311,6 +311,27 @@ fn win32_show_noactivate(hwnd: isize) {
 
 #[cfg(not(target_os = "windows"))]
 fn win32_show_noactivate(_hwnd: isize) {}
+
+/// Ask Windows to trim unused working-set pages when RustyShot is sitting idle in the system tray.
+#[cfg(target_os = "windows")]
+fn win32_trim_working_set() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(
+            h_process: isize,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(proc_handle, usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win32_trim_working_set() {}
 
 #[cfg(target_os = "windows")]
 fn win32_focus_window(hwnd: isize) {
@@ -702,15 +723,21 @@ pub struct RustyShotApp {
     // Thumbnail cache for Dashboard recent captures (async loaded)
     thumb_cache: HashMap<String, TextureHandle>,
     thumb_loading: HashSet<String>,
+    thumb_failed: HashSet<String>,
+    file_exists_cache: HashMap<PathBuf, bool>,
     thumb_tx: mpsc::Sender<(String, Option<RgbaImage>)>,
     thumb_rx: mpsc::Receiver<(String, Option<RgbaImage>)>,
 }
 
 impl RustyShotApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, show_signal: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        event_tx: mpsc::Sender<TrayAction>,
+        event_rx: mpsc::Receiver<TrayAction>,
+    ) -> Self {
         Self::apply_dark_theme(&cc.egui_ctx);
         let storage = StorageManager::new();
-        let config = storage.load_config();
+        let (config, config_warnings) = storage.load_config_with_warnings();
 
         let tray = TrayController::try_new().ok();
         let (hotkeys, hotkey_status) = match HotkeyController::try_new(
@@ -747,76 +774,70 @@ impl RustyShotApp {
         let tray_hidden_bg = Arc::clone(&hidden_in_tray_flag);
         let overlay_bg = Arc::clone(&in_overlay_flag);
         let ctx_wake = cc.egui_ctx.clone();
+        install_event_handlers(tray_ids, hk_ids, event_tx);
         std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(50));
+            while let Ok(first) = event_rx.recv() {
+                let mut batch = vec![first];
+                while let Ok(more) = event_rx.try_recv() {
+                    batch.push(more);
+                }
                 let mut woke = false;
-                if show_signal.swap(false, Ordering::Relaxed) {
-                    if let Ok(mut q) = pending_bg.lock() {
-                        q.push_back(TrayAction::ShowApp);
+                let mut needs_wake_show = false;
+                for a in batch {
+                    if matches!(
+                        a,
+                        TrayAction::CaptureRegion
+                            | TrayAction::RecordRegion
+                            | TrayAction::CaptureFullscreen
+                            | TrayAction::ColorPicker
+                    ) {
+                        if overlay_bg.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if cfg!(target_os = "windows") {
+                            // Cloak + capture FIRST, THEN wake eframe while still cloaked!
+                            spawn_background_capture(
+                                hwnd,
+                                a,
+                                hide_bg.load(Ordering::Relaxed),
+                                tray_hidden_bg.load(Ordering::Relaxed),
+                                0,
+                                Arc::clone(&precap_bg),
+                                Arc::clone(&inflight_bg),
+                                ctx_wake.clone(),
+                            );
+                            continue;
+                        }
                     }
-                    win32_set_cloak(hwnd, false);
-                    win32_show_window(hwnd);
+                    if matches!(
+                        a,
+                        TrayAction::ToggleRecord | TrayAction::OpenFolder | TrayAction::Quit
+                    ) && cfg!(target_os = "windows")
+                        && tray_hidden_bg.load(Ordering::Relaxed)
+                    {
+                        // Wake eframe invisibly (cloaked) so tray actions work without flashing Dashboard!
+                        win32_set_cloak(hwnd, true);
+                        win32_show_noactivate(hwnd);
+                    }
+                    if matches!(
+                        a,
+                        TrayAction::ShowApp
+                            | TrayAction::CaptureWindow
+                            | TrayAction::CaptureRegion
+                            | TrayAction::RecordRegion
+                            | TrayAction::CaptureFullscreen
+                            | TrayAction::ColorPicker
+                    ) {
+                        needs_wake_show = true;
+                    }
+                    if let Ok(mut q) = pending_bg.lock() {
+                        q.push_back(a);
+                    }
                     woke = true;
                 }
-                let evs = poll_background_tray_and_hotkeys(tray_ids.as_ref(), hk_ids.as_ref());
-                if !evs.is_empty() {
-                    let mut needs_wake_show = false;
-                    for a in evs {
-                        if matches!(
-                            a,
-                            TrayAction::CaptureRegion
-                                | TrayAction::RecordRegion
-                                | TrayAction::CaptureFullscreen
-                                | TrayAction::ColorPicker
-                        ) {
-                            if overlay_bg.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            if cfg!(target_os = "windows") {
-                                // Cloak + capture FIRST, THEN wake eframe while still cloaked!
-                                spawn_background_capture(
-                                    hwnd,
-                                    a,
-                                    hide_bg.load(Ordering::Relaxed),
-                                    tray_hidden_bg.load(Ordering::Relaxed),
-                                    0,
-                                    Arc::clone(&precap_bg),
-                                    Arc::clone(&inflight_bg),
-                                    ctx_wake.clone(),
-                                );
-                                continue;
-                            }
-                        }
-                        if matches!(a, TrayAction::ToggleRecord)
-                            && cfg!(target_os = "windows")
-                            && tray_hidden_bg.load(Ordering::Relaxed)
-                        {
-                            // Wake eframe invisibly (cloaked) so ToggleRecord works from tray without flashing Dashboard!
-                            win32_set_cloak(hwnd, true);
-                            win32_show_noactivate(hwnd);
-                        }
-                        if matches!(
-                            a,
-                            TrayAction::ShowApp
-                                | TrayAction::CaptureWindow
-                                | TrayAction::Quit
-                                | TrayAction::CaptureRegion
-                                | TrayAction::RecordRegion
-                                | TrayAction::CaptureFullscreen
-                                | TrayAction::ColorPicker
-                        ) {
-                            needs_wake_show = true;
-                        }
-                        if let Ok(mut q) = pending_bg.lock() {
-                            q.push_back(a);
-                        }
-                        woke = true;
-                    }
-                    if needs_wake_show {
-                        win32_set_cloak(hwnd, false);
-                        win32_show_window(hwnd);
-                    }
+                if needs_wake_show {
+                    win32_set_cloak(hwnd, false);
+                    win32_show_window(hwnd);
                 }
                 if woke {
                     ctx_wake.request_repaint();
@@ -835,7 +856,11 @@ impl RustyShotApp {
             mode: AppMode::Dashboard,
             active_tab: DashboardTab::Capture,
             history_search: String::new(),
-            status_toast: None,
+            status_toast: if config_warnings.is_empty() {
+                None
+            } else {
+                Some((config_warnings.join(" · "), Instant::now()))
+            },
             show_window_picker: false,
             window_list: Vec::new(),
             overlay_color_picker_only: false,
@@ -900,6 +925,8 @@ impl RustyShotApp {
             editor_crop_anchor: None,
             thumb_cache: HashMap::new(),
             thumb_loading: HashSet::new(),
+            thumb_failed: HashSet::new(),
+            file_exists_cache: HashMap::new(),
             thumb_tx,
             thumb_rx,
         }
@@ -998,7 +1025,7 @@ impl RustyShotApp {
             }
             TrayAction::ToggleRecord => {
                 if self.active_recording.is_some() {
-                    self.stop_screen_recording(false);
+                    self.stop_screen_recording(ctx, false);
                 } else if self.pending_record_start.is_some() {
                     self.pending_record_start = None;
                     self.restore_window_after_recording(ctx);
@@ -1021,6 +1048,10 @@ impl RustyShotApp {
             TrayAction::OpenFolder => {
                 let _ = std::fs::create_dir_all(&self.config.save_dir);
                 open_folder_in_os(&self.config.save_dir);
+                if self.window_hidden_in_tray {
+                    win32_hide_window(self.hwnd);
+                    win32_set_cloak(self.hwnd, false);
+                }
             }
             TrayAction::ShowApp => {
                 self.was_hidden_before_capture = false;
@@ -1028,6 +1059,8 @@ impl RustyShotApp {
                 self.was_hidden_before_record = false;
                 self.restore_after_record = false;
                 self.window_hidden_in_tray = false;
+                self.file_exists_cache.clear();
+                self.thumb_failed.clear();
                 self.exit_overlay_to_dashboard(ctx);
                 self.uncloak_countdown = 0;
                 win32_set_cloak(self.hwnd, false);
@@ -1070,6 +1103,15 @@ impl RustyShotApp {
     ) {
         match action {
             TrayAction::CaptureRegion | TrayAction::RecordRegion | TrayAction::ColorPicker => {
+                if action == TrayAction::RecordRegion
+                    && (self.active_recording.is_some()
+                        || self.pending_record_start.is_some()
+                        || self.rec_stop_rx.is_some())
+                {
+                    self.restore_window_visibility_after_capture(ctx);
+                    self.set_toast("Recording already in progress");
+                    return;
+                }
                 self.pending_region_record = action == TrayAction::RecordRegion;
                 self.overlay_color_picker_only = action == TrayAction::ColorPicker;
                 self.window_list = windows;
@@ -1134,13 +1176,18 @@ impl RustyShotApp {
             TrayAction::CaptureFullscreen => match result {
                 Ok(cap) => {
                     let open_ed = self.config.after_capture_open_editor;
-                    if open_ed {
+                    self.finalize_captured_image(ctx, cap.image, "Fullscreen", open_ed);
+                    if open_ed && cfg!(target_os = "windows") && self.hwnd != 0 {
+                        // spawn_background_capture cloaked the window before grabbing the screen;
+                        // always uncloak & focus after Editor renders its first frames.
                         self.window_hidden_in_tray = false;
-                        win32_show_window(self.hwnd);
+                        win32_show_noactivate(self.hwnd);
                         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        self.uncloak_countdown = 3;
+                        self.uncloak_focus = true;
+                        ctx.request_repaint();
                     }
-                    self.finalize_captured_image(ctx, cap.image, "Fullscreen", open_ed);
                 }
                 Err(e) => {
                     self.restore_window_visibility_after_capture(ctx);
@@ -1166,8 +1213,16 @@ impl RustyShotApp {
     }
 
     fn render_pinned_viewports(&mut self, ctx: &egui::Context) {
+        let had_pins = !self.pinned_shots.is_empty();
         self.pinned_shots
             .retain(|p| !p.close_flag.load(Ordering::Relaxed));
+        if had_pins
+            && self.pinned_shots.is_empty()
+            && self.window_hidden_in_tray
+            && self.active_recording.is_none()
+        {
+            win32_trim_working_set();
+        }
 
         for pin in &mut self.pinned_shots {
             if pin.texture.is_none() {
@@ -1186,6 +1241,7 @@ impl RustyShotApp {
             let close_flag = Arc::clone(&pin.close_flag);
             let zoom_bits = Arc::clone(&pin.zoom_bits);
             let opacity_bits = Arc::clone(&pin.opacity_bits);
+            let parent_ctx = ctx.clone();
             let cur_zoom = f32::from_bits(zoom_bits.load(Ordering::Relaxed)).clamp(0.3, 3.0);
             let base_w = (pin.image.width() as f32).clamp(120.0, 960.0);
             let base_h = (pin.image.height() as f32).clamp(80.0, 720.0);
@@ -1203,6 +1259,7 @@ impl RustyShotApp {
                     if pctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
                         close_flag.store(true, Ordering::Relaxed);
                         pctx.send_viewport_cmd(ViewportCommand::Close);
+                        parent_ctx.request_repaint();
                         return;
                     }
 
@@ -1276,6 +1333,7 @@ impl RustyShotApp {
                                                     if ui.small_button("✖").on_hover_text("Unpin (Esc)").clicked() {
                                                         close_flag.store(true, Ordering::Relaxed);
                                                         pctx.send_viewport_cmd(ViewportCommand::Close);
+                                                        parent_ctx.request_repaint();
                                                     }
                                                 });
                                             });
@@ -1287,6 +1345,41 @@ impl RustyShotApp {
         }
     }
 
+    /// Release GPU textures and transient buffers when hiding to the system tray
+    /// so long-running resident sessions stay minimal on RAM/VRAM.
+    fn sync_shared_flags(&self) {
+        let in_overlay = self.mode == AppMode::RegionOverlay;
+        win32_dpi_fix::set_overlay_active(in_overlay);
+        self.hide_on_capture_flag
+            .store(self.config.hide_window_on_capture, Ordering::Relaxed);
+        self.hidden_in_tray_flag
+            .store(self.window_hidden_in_tray, Ordering::Relaxed);
+        self.in_overlay_flag
+            .store(in_overlay, Ordering::Relaxed);
+    }
+
+    fn release_idle_resources_for_tray(&mut self) {
+        self.thumb_cache.clear();
+        self.thumb_cache.shrink_to_fit();
+        self.thumb_loading.clear();
+        self.thumb_failed.clear();
+        self.file_exists_cache.clear();
+        self.file_exists_cache.shrink_to_fit();
+        self.window_list.clear();
+        self.window_list.shrink_to_fit();
+        if self.mode == AppMode::Dashboard {
+            self.working_image = None;
+            self.working_texture = None;
+            self.loupe_texture = None;
+            self.last_loupe_pixel = None;
+            self.working_monitors.clear();
+            self.working_monitors.shrink_to_fit();
+        }
+        if self.active_recording.is_none() && self.pinned_shots.is_empty() {
+            win32_trim_working_set();
+        }
+    }
+
     fn restore_window_visibility_after_capture(&mut self, ctx: &egui::Context) {
         if self.was_hidden_before_capture {
             self.window_hidden_in_tray = true;
@@ -1295,6 +1388,7 @@ impl RustyShotApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             win32_hide_window(self.hwnd);
             win32_set_cloak(self.hwnd, false);
+            self.release_idle_resources_for_tray();
         } else if self.was_minimized_before_capture {
             self.window_hidden_in_tray = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -1348,6 +1442,9 @@ impl RustyShotApp {
         self.working_image = None;
         self.working_texture = None;
         self.working_monitors.clear();
+        self.working_monitors.shrink_to_fit();
+        self.window_list.clear();
+        self.window_list.shrink_to_fit();
         self.loupe_texture = None;
         self.last_loupe_pixel = None;
         self.restore_window_visibility_after_capture(ctx);
@@ -1355,30 +1452,39 @@ impl RustyShotApp {
 
     fn open_in_editor(&mut self, ctx: &egui::Context, img: RgbaImage) {
         self.overlay_target_bounds = None;
-        win32_set_cloak(self.hwnd, true);
-        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-        ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
-        if let Some(saved) = self.win32_overlay_saved.take() {
-            self.pending_bounds =
-                Some((saved.left, saved.top, saved.width, saved.height, false));
-        }
-        self.window_hidden_in_tray = false;
+        let needs_window_transition = self.mode == AppMode::RegionOverlay
+            || self.window_hidden_in_tray
+            || self.win32_overlay_saved.is_some();
         self.was_hidden_before_capture = false;
         self.was_minimized_before_capture = false;
-        win32_show_noactivate(self.hwnd);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        if cfg!(target_os = "windows") && self.hwnd != 0 {
-            self.uncloak_countdown = 3;
-            self.uncloak_focus = true;
-            ctx.request_repaint();
+        if needs_window_transition {
+            win32_set_cloak(self.hwnd, true);
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+            if let Some(saved) = self.win32_overlay_saved.take() {
+                self.pending_bounds =
+                    Some((saved.left, saved.top, saved.width, saved.height, false));
+            }
+            self.window_hidden_in_tray = false;
+            win32_show_noactivate(self.hwnd);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            if cfg!(target_os = "windows") && self.hwnd != 0 {
+                self.uncloak_countdown = 3;
+                self.uncloak_focus = true;
+                ctx.request_repaint();
+            }
         }
         let tex = Self::rgba_to_texture(ctx, "rustyshot_editor", &img);
         self.working_image = Some(img);
         self.working_texture = Some(tex);
         self.history.clear();
         self.next_step_number = 1;
+        self.in_progress_item = None;
+        self.pending_text_pos = None;
+        self.editor_crop_rect = None;
+        self.editor_crop_anchor = None;
         self.editor_zoom = 1.0;
         self.mode = AppMode::Editor;
     }
@@ -1389,6 +1495,25 @@ impl RustyShotApp {
         img: RgbaImage,
         mode_label: &str,
         open_editor_after: bool,
+    ) {
+        self.finalize_captured_image_with_opts(
+            ctx,
+            img,
+            mode_label,
+            open_editor_after,
+            false,
+            false,
+        );
+    }
+
+    fn finalize_captured_image_with_opts(
+        &mut self,
+        ctx: &egui::Context,
+        img: RgbaImage,
+        mode_label: &str,
+        open_editor_after: bool,
+        force_save: bool,
+        force_upload: bool,
     ) {
         let mut saved_path: Option<PathBuf> = None;
         let mut notes = Vec::new();
@@ -1403,8 +1528,10 @@ impl RustyShotApp {
         let img_h = img.height();
         let mut img_opt = Some(img);
         let needs_img_after_save = self.config.after_capture_auto_pin || open_editor_after;
-        let trigger_auto_upload = self.config.ftp.enabled && self.config.ftp.auto_upload;
-        if self.config.auto_save_file {
+        let should_save = force_save || self.config.auto_save_file;
+        let trigger_auto_upload =
+            force_upload || (self.config.ftp.enabled && self.config.ftp.auto_upload);
+        if should_save {
             match StorageManager::build_output_path(&self.config.save_dir, self.config.format) {
                 Ok(p) => {
                     notes.push(format!(
@@ -1445,22 +1572,23 @@ impl RustyShotApp {
                         };
                         std::thread::spawn(move || {
                             let res = save_image_to_file(&img_bg, &p, fmt, jq).map(|()| p);
-                            let mut uploaded_in_bg = false;
-                            match (&res, upload_tx) {
+                            let will_upload_in_bg = upload_tx.is_some();
+                            let _ = tx.send((res.clone(), trigger_auto_upload && !will_upload_in_bg));
+                            ctx_bg.request_repaint();
+                            match (res, upload_tx) {
                                 (Ok(saved_file), Some(utx)) => {
-                                    uploaded_in_bg = true;
-                                    let up_res = run_background_upload(saved_file, &ftp_cfg);
+                                    let up_res = run_background_upload(&saved_file, &ftp_cfg);
                                     let _ = utx.send(up_res);
+                                    ctx_bg.request_repaint();
                                 }
                                 (Err(save_err), Some(utx)) => {
                                     let _ = utx.send(Err(format!(
                                         "Upload skipped (save failed: {save_err})"
                                     )));
+                                    ctx_bg.request_repaint();
                                 }
                                 _ => {}
                             }
-                            let _ = tx.send((res, trigger_auto_upload && !uploaded_in_bg));
-                            ctx_bg.request_repaint();
                         });
                     }
                 }
@@ -1584,9 +1712,12 @@ impl RustyShotApp {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             win32_hide_window(self.hwnd);
             win32_set_cloak(self.hwnd, false);
+            self.release_idle_resources_for_tray();
         } else if self.restore_after_record {
             self.restore_after_record = false;
             self.window_hidden_in_tray = false;
+            self.file_exists_cache.clear();
+            self.thumb_failed.clear();
             win32_set_cloak(self.hwnd, false);
             win32_show_window(self.hwnd);
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -1595,7 +1726,7 @@ impl RustyShotApp {
         }
     }
 
-    fn stop_screen_recording(&mut self, discard: bool) {
+    fn stop_screen_recording(&mut self, ctx: &egui::Context, discard: bool) {
         self.recording_region = None;
         let Some(handle) = self.active_recording.take() else {
             return;
@@ -1608,12 +1739,14 @@ impl RustyShotApp {
         } else {
             "Finalizing video..."
         });
+        let ctx_bg = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(handle.stop());
+            ctx_bg.request_repaint();
         });
     }
 
-    fn spawn_ftp_upload(&mut self, path: PathBuf) {
+    fn spawn_ftp_upload(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.upload_rx.is_some() {
             self.set_toast("Upload already in progress");
             return;
@@ -1637,14 +1770,26 @@ impl RustyShotApp {
             path: path.clone(),
         });
         self.set_toast(format!("Uploading {filename}..."));
+        let ctx_bg = ctx.clone();
         std::thread::spawn(move || {
             let res = run_background_upload(&path, &ftp_cfg);
             let _ = tx.send(res);
+            ctx_bg.request_repaint();
         });
     }
 
     fn build_selected_region_image(&self) -> Option<RgbaImage> {
         let base = self.working_image.as_ref()?;
+        if self.history.items.is_empty() {
+            if let Some(sel) = self.selection_rect {
+                let x = sel.min.x.max(0.0) as u32;
+                let y = sel.min.y.max(0.0) as u32;
+                let w = sel.width().max(1.0) as u32;
+                let h = sel.height().max(1.0) as u32;
+                return Some(crop_rgba_image(base, x, y, w, h));
+            }
+            return Some(base.clone());
+        }
         let rendered = render_annotations_to_image(base, &self.history.items);
         if let Some(sel) = self.selection_rect {
             let x = sel.min.x.max(0.0) as u32;
@@ -1659,11 +1804,11 @@ impl RustyShotApp {
 
     fn render_recording_floating_bar(&mut self, ctx: &egui::Context) {
         if self.rec_cancel_requested.swap(false, Ordering::Relaxed) {
-            self.stop_screen_recording(true);
+            self.stop_screen_recording(ctx, true);
             return;
         }
         if self.rec_stop_requested.swap(false, Ordering::Relaxed) {
-            self.stop_screen_recording(false);
+            self.stop_screen_recording(ctx, false);
             return;
         }
         if self.rec_pause_requested.swap(false, Ordering::Relaxed)
@@ -1777,6 +1922,7 @@ impl RustyShotApp {
         let stop_flag_inner = Arc::clone(&self.rec_stop_requested);
         let pause_flag_inner = Arc::clone(&self.rec_pause_requested);
         let cancel_flag_inner = Arc::clone(&self.rec_cancel_requested);
+        let parent_ctx = ctx.clone();
         let rec_id = ViewportId::from_hash_of("rustyshot_floating_rec_bar");
 
         ctx.show_viewport_deferred(
@@ -1791,6 +1937,7 @@ impl RustyShotApp {
                 rctx.request_repaint_after(Duration::from_millis(250));
                 if rctx.input(|i| i.viewport().close_requested()) {
                     stop_flag_inner.store(true, Ordering::Relaxed);
+                    parent_ctx.request_repaint();
                 }
                 egui::CentralPanel::default()
                     .frame(
@@ -1847,6 +1994,7 @@ impl RustyShotApp {
                                     .clicked()
                                 {
                                     cancel_flag_inner.store(true, Ordering::Relaxed);
+                                    parent_ctx.request_repaint();
                                 }
                                 let stop_btn = egui::Button::new(
                                     RichText::new("⏹ Stop").color(Color32::WHITE).strong(),
@@ -1858,6 +2006,7 @@ impl RustyShotApp {
                                     .clicked()
                                 {
                                     stop_flag_inner.store(true, Ordering::Relaxed);
+                                    parent_ctx.request_repaint();
                                 }
                                 let pause_btn = egui::Button::new(
                                     RichText::new(if is_paused { "▶" } else { "⏸" })
@@ -1875,6 +2024,7 @@ impl RustyShotApp {
                                     .clicked()
                                 {
                                     pause_flag_inner.store(true, Ordering::Relaxed);
+                                    parent_ctx.request_repaint();
                                 }
                             });
                         });
@@ -2097,7 +2247,7 @@ impl RustyShotApp {
                             .button(RichText::new("⏹ Stop REC").color(Color32::from_rgb(252, 165, 165)))
                             .clicked()
                         {
-                            self.stop_screen_recording(false);
+                            self.stop_screen_recording(ctx, false);
                         }
                     } else {
                         ui.label(
@@ -2191,9 +2341,9 @@ impl RustyShotApp {
                     });
                 }
                 if discard_now {
-                    self.stop_screen_recording(true);
+                    self.stop_screen_recording(ctx, true);
                 } else if stop_now {
-                    self.stop_screen_recording(false);
+                    self.stop_screen_recording(ctx, false);
                 }
             }
 
@@ -2406,7 +2556,7 @@ impl RustyShotApp {
                     if ui.button(tr(lang, "📤 Upload Any File Now...", "📤 Chọn file bất kỳ để Upload ngay...")).clicked()
                         && let Some(path) = rfd::FileDialog::new().pick_file()
                     {
-                        self.spawn_ftp_upload(path);
+                        self.spawn_ftp_upload(ctx, path);
                     }
                     ui.add_space(8.0);
                     ui.checkbox(&mut self.config.ftp.enabled, tr(lang, "Enable Remote Upload (SFTP / FTP)", "Bật Upload từ xa (SFTP / FTP)"));
@@ -2467,13 +2617,23 @@ impl RustyShotApp {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(tr(lang, "🔌 Test FTP Connection", "🔌 Kiểm tra kết nối")).clicked() {
-                            let cfg = self.config.ftp.clone();
-                            let (tx, rx) = mpsc::channel();
-                            self.upload_rx = Some(rx);
-                            self.ftp_test_status = Some(tr(lang, "Testing connection...", "Đang kiểm tra kết nối...").to_string());
-                            std::thread::spawn(move || {
-                                let _ = tx.send(test_ftp_connection(&cfg).map(|m| (m, None, None)));
-                            });
+                            if self.upload_rx.is_some() {
+                                self.set_toast(tr(
+                                    lang,
+                                    "Upload or connection test already in progress",
+                                    "Đang có tiến trình upload hoặc kiểm tra kết nối",
+                                ));
+                            } else {
+                                let cfg = self.config.ftp.clone();
+                                let (tx, rx) = mpsc::channel();
+                                self.upload_rx = Some(rx);
+                                self.ftp_test_status = Some(tr(lang, "Testing connection...", "Đang kiểm tra kết nối...").to_string());
+                                let ctx_bg = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(test_ftp_connection(&cfg).map(|m| (m, None, None)));
+                                    ctx_bg.request_repaint();
+                                });
+                            }
                         }
                         if ui.button(tr(lang, "💾 Save FTP Config", "💾 Lưu cấu hình FTP")).clicked() {
                             let _ = self.storage.save_config(&self.config);
@@ -2500,6 +2660,8 @@ impl RustyShotApp {
                             if !self.config.recent_captures.is_empty() && ui.small_button(tr(lang, "Clear All", "Xóa tất cả")).clicked() {
                                 self.config.recent_captures.clear();
                                 self.thumb_cache.clear();
+                                self.thumb_failed.clear();
+                                self.file_exists_cache.clear();
                                 let _ = self.storage.save_config(&self.config);
                             }
                         });
@@ -2620,6 +2782,10 @@ impl RustyShotApp {
                                 }
                                 None
                             });
+                            #[cfg(target_os = "windows")]
+                            if captured.is_none() {
+                                ctx.request_repaint_after(Duration::from_millis(80));
+                            }
                             #[cfg(target_os = "windows")]
                             let captured = captured.or_else(|| {
                                 if is_win_printscreen_pressed() {
@@ -2835,6 +3001,8 @@ impl RustyShotApp {
             self.show_window_picker = open;
             if let Some(wid) = picked_id {
                 self.show_window_picker = false;
+                self.window_list.clear();
+                self.window_list.shrink_to_fit();
                 match capture_window_by_id(wid) {
                     Ok(img) => {
                         let open_ed = self.config.after_capture_open_editor;
@@ -2842,6 +3010,9 @@ impl RustyShotApp {
                     }
                     Err(e) => self.set_toast(format!("Window capture failed: {e}")),
                 }
+            } else if !self.show_window_picker {
+                self.window_list.clear();
+                self.window_list.shrink_to_fit();
             }
         }
     }
@@ -2907,19 +3078,28 @@ impl RustyShotApp {
                         ui.horizontal(|ui| {
                             if let Some(ref p) = rec.file_path {
                                 let is_video = rec.mode.starts_with("Video");
+                                let file_exists = *self
+                                    .file_exists_cache
+                                    .entry(p.clone())
+                                    .or_insert_with(|| p.exists());
                                 if !is_video
+                                    && file_exists
+                                    && self.thumb_loading.len() < 2
                                     && !self.thumb_cache.contains_key(&rec.id)
                                     && !self.thumb_loading.contains(&rec.id)
+                                    && !self.thumb_failed.contains(&rec.id)
                                 {
                                     self.thumb_loading.insert(rec.id.clone());
                                     let tx = self.thumb_tx.clone();
                                     let id_bg = rec.id.clone();
                                     let p_bg = p.clone();
+                                    let ctx_bg = ctx.clone();
                                     std::thread::spawn(move || {
                                         let thumb = image::open(&p_bg)
                                             .ok()
                                             .map(|img| img.thumbnail(80, 48).to_rgba8());
                                         let _ = tx.send((id_bg, thumb));
+                                        ctx_bg.request_repaint();
                                     });
                                 }
                                 if let Some(tex) = self.thumb_cache.get(&rec.id) {
@@ -2965,7 +3145,7 @@ impl RustyShotApp {
                                         if ph_resp.hovered() {
                                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                         }
-                                        if ph_resp.on_hover_text("Click to play video").clicked() && p.exists() {
+                                        if ph_resp.on_hover_text("Click to play video").clicked() && file_exists {
                                             play_video_path = Some(p.clone());
                                         }
                                     }
@@ -3022,7 +3202,10 @@ impl RustyShotApp {
                                     }
                                 }
                                 if let Some(ref p) = rec.file_path
-                                    && p.exists()
+                                    && *self
+                                        .file_exists_cache
+                                        .entry(p.clone())
+                                        .or_insert_with(|| p.exists())
                                 {
                                     let is_video = rec.mode.starts_with("Video");
                                     if ui.small_button("📂").on_hover_text("Open containing folder").clicked()
@@ -3086,7 +3269,7 @@ impl RustyShotApp {
             }
         }
         if let Some(p) = ftp_path {
-            self.spawn_ftp_upload(p);
+            self.spawn_ftp_upload(ctx, p);
         }
         if let Some(u) = copy_url {
             match copy_text_to_clipboard(&u) {
@@ -3104,6 +3287,7 @@ impl RustyShotApp {
         if let Some(id) = delete_id {
             self.config.recent_captures.retain(|r| r.id != id);
             self.thumb_cache.remove(&id);
+            self.thumb_failed.remove(&id);
             let _ = self.storage.save_config(&self.config);
         }
     }
@@ -3974,6 +4158,7 @@ impl RustyShotApp {
         let mut do_copy = false;
         let mut do_save = false;
         let mut do_save_as = false;
+        let mut do_upload = false;
         let mut do_pin = false;
         let mut do_rotate_cw = false;
         let mut do_rotate_ccw = false;
@@ -4112,6 +4297,9 @@ impl RustyShotApp {
                     }
                     if ui.button(RichText::new("💾 Save As...").size(13.5)).clicked() {
                         do_save_as = true;
+                    }
+                    if ui.button(RichText::new("☁ Upload").size(13.5)).clicked() {
+                        do_upload = true;
                     }
                 });
             });
@@ -4330,32 +4518,41 @@ impl RustyShotApp {
         if (do_rotate_cw || do_rotate_ccw || do_flip_h || do_flip_v || do_apply_crop)
             && let Some(ref base) = self.working_image
         {
-            let mut rendered = render_annotations_to_image(base, &self.history.items);
-                if do_rotate_cw {
-                    rendered = rotate_90_cw(&rendered);
-                } else if do_rotate_ccw {
-                    rendered = rotate_90_ccw(&rendered);
-                } else if do_flip_h {
-                    rendered = flip_horizontal(&rendered);
-                } else if do_flip_v {
-                    rendered = flip_vertical(&rendered);
-                } else if do_apply_crop && let Some(cr) = self.editor_crop_rect {
-                    rendered = crop_rgba_image(
-                        &rendered,
-                        cr.min.x.max(0.0) as u32,
-                        cr.min.y.max(0.0) as u32,
-                        cr.width().max(1.0) as u32,
-                        cr.height().max(1.0) as u32,
-                    );
-                    self.editor_crop_rect = None;
-                }
-                self.open_in_editor(ctx, rendered);
+            let annotated;
+            let src = if self.history.items.is_empty() {
+                base
+            } else {
+                annotated = render_annotations_to_image(base, &self.history.items);
+                &annotated
+            };
+            let transformed = if do_rotate_cw {
+                rotate_90_cw(src)
+            } else if do_rotate_ccw {
+                rotate_90_ccw(src)
+            } else if do_flip_h {
+                flip_horizontal(src)
+            } else if do_flip_v {
+                flip_vertical(src)
+            } else if do_apply_crop && let Some(cr) = self.editor_crop_rect {
+                self.editor_crop_rect = None;
+                crop_rgba_image(
+                    src,
+                    cr.min.x.max(0.0) as u32,
+                    cr.min.y.max(0.0) as u32,
+                    cr.width().max(1.0) as u32,
+                    cr.height().max(1.0) as u32,
+                )
+            } else {
+                src.clone()
+            };
+            self.open_in_editor(ctx, transformed);
         }
 
         if go_back {
             self.mode = AppMode::Dashboard;
             self.working_image = None;
             self.working_texture = None;
+            self.history.clear();
             self.in_progress_item = None;
             self.editor_crop_rect = None;
             self.editor_crop_anchor = None;
@@ -4368,8 +4565,14 @@ impl RustyShotApp {
         } else if do_copy
             && let Some(ref base) = self.working_image
         {
-            let rendered = render_annotations_to_image(base, &self.history.items);
-            match copy_image_to_clipboard(&rendered) {
+            let annotated;
+            let target = if self.history.items.is_empty() {
+                base
+            } else {
+                annotated = render_annotations_to_image(base, &self.history.items);
+                &annotated
+            };
+            match copy_image_to_clipboard(target) {
                 Ok(()) => self.set_toast("Copied annotated image to clipboard"),
                 Err(e) => self.set_toast(format!("Clipboard error: {e}")),
             }
@@ -4377,7 +4580,20 @@ impl RustyShotApp {
             && let Some(ref base) = self.working_image
         {
             let rendered = render_annotations_to_image(base, &self.history.items);
-            self.finalize_captured_image(ctx, rendered, "Edited", false);
+            self.finalize_captured_image_with_opts(ctx, rendered, "Edited", false, true, false);
+        } else if do_upload
+            && let Some(ref base) = self.working_image
+        {
+            if self.upload_rx.is_some() {
+                self.set_toast("Upload already in progress");
+            } else if self.config.ftp.host.trim().is_empty() {
+                let err = "FTP host is not configured in Settings".to_string();
+                self.upload_banner = Some(UploadBannerState::Error(err.clone()));
+                self.set_toast(err);
+            } else {
+                let rendered = render_annotations_to_image(base, &self.history.items);
+                self.finalize_captured_image_with_opts(ctx, rendered, "Edited", false, true, true);
+            }
         } else if do_save_as
             && let Some(ref base) = self.working_image
             && let Some(path) = rfd::FileDialog::new()
@@ -4386,7 +4602,13 @@ impl RustyShotApp {
                 .add_filter("JPEG", &["jpg", "jpeg"])
                 .save_file()
         {
-            let rendered = render_annotations_to_image(base, &self.history.items);
+            let annotated;
+            let target = if self.history.items.is_empty() {
+                base
+            } else {
+                annotated = render_annotations_to_image(base, &self.history.items);
+                &annotated
+            };
             let fmt = if path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -4396,7 +4618,7 @@ impl RustyShotApp {
             } else {
                 ImageFormatChoice::Png
             };
-            match save_image_to_file(&rendered, &path, fmt, self.config.jpeg_quality) {
+            match save_image_to_file(target, &path, fmt, self.config.jpeg_quality) {
                 Ok(()) => self.set_toast(format!("Saved to {}", path.display())),
                 Err(e) => self.set_toast(format!("Save failed: {e}")),
             }
@@ -4419,6 +4641,7 @@ impl eframe::App for RustyShotApp {
             win32_hide_window(self.hwnd);
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.release_idle_resources_for_tray();
         }
 
         // Apply deferred Win32 window bounds after winit finishes style/decoration updates (while cloaked)
@@ -4450,14 +4673,7 @@ impl eframe::App for RustyShotApp {
         }
 
         // Sync shared flags for background hotkey thread & Win32 DPI WndProc hook
-        let in_overlay = self.mode == AppMode::RegionOverlay;
-        win32_dpi_fix::set_overlay_active(in_overlay);
-        self.hide_on_capture_flag
-            .store(self.config.hide_window_on_capture, Ordering::Relaxed);
-        self.hidden_in_tray_flag
-            .store(self.window_hidden_in_tray, Ordering::Relaxed);
-        self.in_overlay_flag
-            .store(in_overlay, Ordering::Relaxed);
+        self.sync_shared_flags();
 
         // Apply any pre-captured screenshot taken cleanly while window was hidden
         let ready_capture = self
@@ -4483,15 +4699,22 @@ impl eframe::App for RustyShotApp {
         }
         #[cfg(target_os = "linux")]
         if self.tray.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(120));
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
 
         // Poll async thumbnail decoding
+        let mut received_thumb = false;
         while let Ok((id, maybe_img)) = self.thumb_rx.try_recv() {
             self.thumb_loading.remove(&id);
+            if self.window_hidden_in_tray {
+                continue;
+            }
+            received_thumb = true;
             if let Some(thumb) = maybe_img {
                 let tex = Self::rgba_to_texture(ctx, &format!("thumb_{id}"), &thumb);
                 self.thumb_cache.insert(id, tex);
+            } else {
+                self.thumb_failed.insert(id);
             }
         }
         if self.thumb_cache.len() > 32 {
@@ -4502,9 +4725,10 @@ impl eframe::App for RustyShotApp {
                 .map(|r| r.id.as_str())
                 .collect();
             self.thumb_cache.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.thumb_failed.retain(|k| valid_ids.contains(k.as_str()));
         }
-        if !self.thumb_loading.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(60));
+        if received_thumb {
+            ctx.request_repaint();
         }
 
         // Poll async image save
@@ -4514,12 +4738,14 @@ impl eframe::App for RustyShotApp {
                 self.save_rx = None;
                 match res {
                     Ok(p) => {
+                        self.file_exists_cache.insert(p.clone(), true);
+                        self.thumb_failed.clear();
                         self.set_toast(format!(
                             "Saved {}",
                             p.file_name().unwrap_or_default().to_string_lossy()
                         ));
                         if trigger_upload {
-                            self.spawn_ftp_upload(p);
+                            self.spawn_ftp_upload(ctx, p);
                         }
                     }
                     Err(e) => self.set_toast(format!("Save error: {e}")),
@@ -4528,10 +4754,11 @@ impl eframe::App for RustyShotApp {
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.save_rx = None;
             }
-            Some(Err(mpsc::TryRecvError::Empty)) => {
-                ctx.request_repaint_after(Duration::from_millis(40));
+            Some(Err(mpsc::TryRecvError::Empty)) if !self.window_hidden_in_tray => {
+                // Worker calls ctx_bg.request_repaint() on completion; keep a slow fallback only.
+                ctx.request_repaint_after(Duration::from_millis(250));
             }
-            None => {}
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
 
         // Poll delayed recording start (after dashboard/overlay finishes hiding)
@@ -4575,13 +4802,14 @@ impl eframe::App for RustyShotApp {
                             self.config.recent_captures.insert(0, record);
                             self.config.recent_captures.truncate(24);
                             let _ = self.storage.save_config(&self.config);
+                            self.file_exists_cache.insert(r.path.clone(), true);
                             self.set_toast(format!(
                                 "Saved {} ({} frames)",
                                 r.path.file_name().unwrap_or_default().to_string_lossy(),
                                 r.frames
                             ));
                             if self.config.ftp.enabled && self.config.ftp.auto_upload {
-                                self.spawn_ftp_upload(r.path);
+                                self.spawn_ftp_upload(ctx, r.path);
                             }
                         }
                     }
@@ -4597,10 +4825,10 @@ impl eframe::App for RustyShotApp {
                 self.rec_discard_on_stop = false;
                 self.restore_window_after_recording(ctx);
             }
-            Some(Err(mpsc::TryRecvError::Empty)) => {
-                ctx.request_repaint_after(Duration::from_millis(80));
+            Some(Err(mpsc::TryRecvError::Empty)) if !self.window_hidden_in_tray => {
+                ctx.request_repaint_after(Duration::from_millis(250));
             }
-            None => {}
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
 
         // Poll background FTP upload / test results
@@ -4643,10 +4871,10 @@ impl eframe::App for RustyShotApp {
                     self.upload_banner = None;
                 }
             }
-            Some(Err(mpsc::TryRecvError::Empty)) => {
-                ctx.request_repaint_after(Duration::from_millis(100));
+            Some(Err(mpsc::TryRecvError::Empty)) if !self.window_hidden_in_tray => {
+                ctx.request_repaint_after(Duration::from_millis(250));
             }
-            None => {}
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
 
         // Execute delayed capture once window has minimized / countdown elapsed
@@ -4665,16 +4893,24 @@ impl eframe::App for RustyShotApp {
         }
 
         match self.mode {
-            AppMode::Dashboard => self.render_dashboard(ctx),
+            AppMode::Dashboard => {
+                if !self.window_hidden_in_tray {
+                    self.render_dashboard(ctx);
+                }
+            }
             AppMode::RegionOverlay => self.render_region_overlay(ctx),
-            AppMode::Editor => self.render_editor(ctx),
+            AppMode::Editor => {
+                if !self.window_hidden_in_tray {
+                    self.render_editor(ctx);
+                }
+            }
         }
 
         self.render_pinned_viewports(ctx);
         self.render_recording_floating_bar(ctx);
 
         // Global Ctrl+V paste image or Drag & Drop image in Dashboard
-        if self.mode == AppMode::Dashboard {
+        if self.mode == AppMode::Dashboard && !self.window_hidden_in_tray {
             let paste_req = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V));
             if paste_req {
                 match paste_image_from_clipboard() {
@@ -4704,21 +4940,26 @@ impl eframe::App for RustyShotApp {
 
         // Toast notification overlay
         if let Some((ref msg, created)) = self.status_toast {
-            if created.elapsed() < Duration::from_secs(4) {
-                egui::Area::new(egui::Id::new("rustyshot_toast"))
-                    .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
-                    .order(egui::Order::Foreground)
-                    .show(ctx, |ui| {
-                        egui::Frame::none()
-                            .fill(Color32::from_rgb(22, 30, 46))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
-                            .rounding(Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(msg).color(Color32::WHITE).size(12.0));
-                            });
-                    });
-                ctx.request_repaint_after(Duration::from_millis(100));
+            let elapsed = created.elapsed();
+            if elapsed < Duration::from_secs(4) {
+                if !self.window_hidden_in_tray {
+                    egui::Area::new(egui::Id::new("rustyshot_toast"))
+                        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(22, 30, 46))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(msg).color(Color32::WHITE).size(12.0));
+                                });
+                        });
+                    // Schedule a single repaint right after expiry instead of polling at 10 FPS.
+                    let remaining = Duration::from_secs(4).saturating_sub(elapsed);
+                    ctx.request_repaint_after(remaining + Duration::from_millis(20));
+                }
             } else {
                 self.status_toast = None;
             }
@@ -4739,8 +4980,9 @@ impl eframe::App for RustyShotApp {
             }
         }
 
-        // Poll tray/hotkeys periodically when idle
-        ctx.request_repaint_after(Duration::from_millis(120));
+        // Re-sync shared flags AFTER all state transitions so background hotkey/tray handlers
+        // immediately observe exit from RegionOverlay or hide-to-tray even with 0 idle repaints.
+        self.sync_shared_flags();
     }
 }
 
@@ -4956,7 +5198,7 @@ fn apply_resize_handle(orig: Rect, h: ResizeHandle, pt: Pos2, max_w: f32, max_h:
 
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    if !s.is_ascii() || s.len() != 6 {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -5053,4 +5295,20 @@ fn is_win_printscreen_pressed() -> bool {
     const VK_SNAPSHOT: i32 = 0x2C;
     // Bit 15 set means key is currently held down
     (unsafe { GetAsyncKeyState(VK_SNAPSHOT) } & (0x8000u16 as i16)) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex_rgb;
+
+    #[test]
+    fn test_parse_hex_rgb_handles_valid_and_utf8_edge_cases() {
+        assert_eq!(parse_hex_rgb("#38BDF8"), Some((0x38, 0xBD, 0xF8)));
+        assert_eq!(parse_hex_rgb("00ff10"), Some((0x00, 0xFF, 0x10)));
+        assert_eq!(parse_hex_rgb("#12345"), None);
+        assert_eq!(parse_hex_rgb("ZZZZZZ"), None);
+        // 6-byte non-ASCII UTF-8 strings must return None without slicing panic
+        assert_eq!(parse_hex_rgb("ắắ"), None);
+        assert_eq!(parse_hex_rgb("#áéí"), None);
+    }
 }

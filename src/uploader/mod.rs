@@ -78,8 +78,42 @@ fn build_rustls_config(ignore_tls_errors: bool) -> Result<ClientConfig, String> 
     }
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn normalize_remote_dir(remote_dir: &str) -> String {
+    let replaced = remote_dir.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    let is_abs = replaced.starts_with('/');
+    for seg in replaced.split('/') {
+        if !seg.is_empty() && seg != "." {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return if is_abs {
+            "/".to_string()
+        } else {
+            String::new()
+        };
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
 fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
-    let addr = format!("{host}:{port}");
+    let clean_host = strip_ipv6_brackets(host.trim());
+    let addr = if clean_host.contains(':') {
+        format!("[{clean_host}]:{port}")
+    } else {
+        format!("{clean_host}:{port}")
+    };
     let addrs: Vec<_> = addr
         .to_socket_addrs()
         .map_err(|e| format!("Cannot resolve {addr}: {e}"))?
@@ -121,7 +155,7 @@ fn connect_and_login_ftp(cfg: &FtpConfig) -> Result<RustlsFtpStream, String> {
         let tls_cfg = build_rustls_config(cfg.ignore_tls_errors)?;
         let connector = RustlsConnector::from(Arc::new(tls_cfg));
         ftp = ftp
-            .into_secure(connector, host)
+            .into_secure(connector, strip_ipv6_brackets(host))
             .map_err(|e| format!("FTPS Explicit TLS handshake failed: {e}"))?;
     }
 
@@ -139,7 +173,14 @@ fn connect_and_login_ftp(cfg: &FtpConfig) -> Result<RustlsFtpStream, String> {
 }
 
 fn ensure_and_cwd(ftp: &mut RustlsFtpStream, remote_dir: &str, username: &str) -> Result<(), String> {
-    let trimmed = remote_dir.trim();
+    let normalized = normalize_remote_dir(remote_dir);
+    let trimmed = if normalized == "~" {
+        ""
+    } else if let Some(rel) = normalized.strip_prefix("~/") {
+        rel
+    } else {
+        normalized.as_str()
+    };
     if trimmed.is_empty() || trimmed == "/" {
         return Ok(());
     }
@@ -204,9 +245,19 @@ fn connect_sftp(cfg: &FtpConfig) -> Result<(Session, ssh2::Sftp), String> {
 }
 
 fn ensure_sftp_dir(sftp: &ssh2::Sftp, remote_dir: &str) -> Result<String, String> {
-    let trimmed = remote_dir.trim().trim_end_matches('/');
+    let normalized = normalize_remote_dir(remote_dir);
+    let trimmed = if normalized == "~" {
+        "."
+    } else if let Some(rel) = normalized.strip_prefix("~/") {
+        rel
+    } else {
+        normalized.as_str()
+    };
     if trimmed.is_empty() || trimmed == "/" {
         return Ok("/".to_string());
+    }
+    if trimmed == "." {
+        return Ok(".".to_string());
     }
 
     if sftp.stat(Path::new(trimmed)).is_ok() {
@@ -218,6 +269,7 @@ fn ensure_sftp_dir(sftp: &ssh2::Sftp, remote_dir: &str) -> Result<String, String
     } else {
         ".".to_string()
     };
+    let mut last_err: Option<String> = None;
 
     for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
         if current.is_empty() {
@@ -228,13 +280,18 @@ fn ensure_sftp_dir(sftp: &ssh2::Sftp, remote_dir: &str) -> Result<String, String
             current = format!("{current}/{seg}");
         }
         let p = Path::new(&current);
-        if sftp.stat(p).is_err() {
-            let _ = sftp.mkdir(p, 0o755);
+        if sftp.stat(p).is_err()
+            && let Err(e) = sftp.mkdir(p, 0o755)
+        {
+            last_err = Some(e.to_string());
         }
     }
 
-    if sftp.stat(Path::new(trimmed)).is_err() {
-        return Err(format!("SFTP remote directory unavailable: {trimmed}"));
+    if let Err(stat_err) = sftp.stat(Path::new(trimmed)) {
+        let detail = last_err.unwrap_or_else(|| stat_err.to_string());
+        return Err(format!(
+            "SFTP remote directory unavailable '{trimmed}': {detail}"
+        ));
     }
     Ok(trimmed.to_string())
 }
@@ -249,13 +306,15 @@ pub fn build_public_url(prefix: &str, filename: &str) -> Option<String> {
 }
 
 pub fn build_remote_path(remote_dir: &str, filename: &str) -> String {
-    let dir = remote_dir.trim().trim_end_matches('/');
-    if dir.is_empty() {
+    let norm = normalize_remote_dir(remote_dir);
+    if norm.is_empty() || norm == "/" || norm == "~" {
         format!("/{filename}")
-    } else if dir.starts_with('/') {
-        format!("{dir}/{filename}")
+    } else if norm.starts_with('/') {
+        format!("{norm}/{filename}")
+    } else if let Some(rel) = norm.strip_prefix("~/") {
+        format!("/{rel}/{filename}")
     } else {
-        format!("/{dir}/{filename}")
+        format!("/{norm}/{filename}")
     }
 }
 
@@ -309,23 +368,29 @@ pub fn upload_file_to_ftp(local_path: &Path, cfg: &FtpConfig) -> Result<FtpUploa
                 .create(Path::new(&full_remote))
                 .map_err(|e| format!("SFTP create '{full_remote}' failed: {e}"))?;
             let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = local_file
-                    .read(&mut buf)
-                    .map_err(|e| format!("Read error: {e}"))?;
-                if n == 0 {
-                    break;
+            let transfer_res: Result<(), String> = (|| {
+                loop {
+                    let n = local_file
+                        .read(&mut buf)
+                        .map_err(|e| format!("Read error: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(chunk) = buf.get(..n) {
+                        remote_file
+                            .write_all(chunk)
+                            .map_err(|e| format!("SFTP write failed: {e}"))?;
+                    }
                 }
-                if let Some(chunk) = buf.get(..n) {
-                    remote_file
-                        .write_all(chunk)
-                        .map_err(|e| format!("SFTP write failed: {e}"))?;
-                }
-            }
-            remote_file
-                .flush()
-                .map_err(|e| format!("SFTP flush failed: {e}"))?;
+                remote_file
+                    .flush()
+                    .map_err(|e| format!("SFTP flush failed: {e}"))
+            })();
             drop(remote_file);
+            if let Err(err) = transfer_res {
+                let _ = sftp.unlink(Path::new(&full_remote));
+                return Err(err);
+            }
             Ok(FtpUploadResult {
                 remote_path: full_remote,
                 public_url,
@@ -374,5 +439,18 @@ mod tests {
             "/public_html/shots/shot.png"
         );
         assert_eq!(build_remote_path("uploads", "v.mp4"), "/uploads/v.mp4");
+        assert_eq!(
+            build_remote_path(r"uploads\2026\.\img", "a.png"),
+            "/uploads/2026/img/a.png"
+        );
+        assert_eq!(build_remote_path("~/shots/", "a.png"), "/shots/a.png");
+        assert_eq!(build_remote_path("~", "a.png"), "/a.png");
+    }
+
+    #[test]
+    fn test_strip_ipv6_brackets() {
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert_eq!(strip_ipv6_brackets("::1"), "::1");
+        assert_eq!(strip_ipv6_brackets("example.com"), "example.com");
     }
 }

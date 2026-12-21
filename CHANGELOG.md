@@ -2,6 +2,31 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.41] - 2026-12-21
+### Kiến trúc sự kiện nền 0% CPU idle, sửa lỗi chụp toàn màn hình/Editor, cứng hóa FTP/SFTP/Storage/Recorder & nâng cấp chất lượng sau Check/QC/QA
+- **Chuyển Tray/Hotkey/Single-Instance sang event-driven (`src/main.rs`, `src/tray/mod.rs`, `src/app.rs`):**
+  - Thay vòng lặp polling 50ms và `request_repaint_after(120ms)` bằng `set_event_handler` + `mpsc::channel`, chỉ đánh thức app khi có sự kiện thực tế.
+  - Thêm `release_idle_resources_for_tray()` và `win32_trim_working_set()` khi ẩn về Tray; cache `file_exists_cache`, `thumb_failed`, giới hạn tối đa 2 luồng decode thumbnail đồng thời và luôn gọi `request_repaint()` khi tác vụ nền hoàn tất.
+  - Single-instance listener (`127.0.0.1:47831`) đặt timeout đọc `250ms`, kiểm tra prefix `SHOW` an toàn bằng `buf.get(..n)` (không còn cảnh báo `clippy::indexing_slicing`).
+  - Nâng `max_texture_dimension_2d` theo giới hạn GPU (tối đa `16384`) và chuyển `memory_hints` sang `wgpu::MemoryHints::MemoryUsage`.
+- **Sửa lỗi chụp toàn màn hình mở Editor & bổ sung Save/Upload trực tiếp (`src/app.rs`):**
+  - Sửa nhánh `CaptureFullscreen` khi bật mở Editor trên Windows: gọi `finalize_captured_image()` trước, sau đó hiện cửa sổ với `win32_show_noactivate` và đặt `uncloak_countdown = 3`, `uncloak_focus = true` để đảm bảo bỏ DWM cloak sau khi Editor render xong.
+  - Tách `finalize_captured_image_with_opts(..., force_save, force_upload)`: nút `💾 Save` luôn lưu kể cả khi tắt `auto_save_file`; thêm nút `☁ Upload` trực tiếp trên thanh công cụ Editor (kiểm tra cấu hình host và chống upload chồng chéo).
+  - Gửi kết quả `save_rx` ngay sau khi ghi file xong (kèm `ctx_bg.request_repaint()`) trước khi chạy upload nền để toast `Saved ...` hiển thị tức thời thay vì chờ upload hoàn tất.
+  - Chuyển việc reset `was_hidden_before_capture` và `was_minimized_before_capture` trong `open_in_editor()` ra ngoài nhánh `if needs_window_transition` để tránh tự minimize lại khi Save/Upload từ Editor; dọn state `in_progress_item`, `pending_text_pos`, `editor_crop_rect`, `editor_crop_anchor` khi đổi ảnh; tránh clone ảnh dư thừa khi chưa có annotation.
+  - Chặn tái nhập `TrayAction::RecordRegion` ngay trong `apply_captured_result()` khi đã có phiên quay đang chạy, đang chờ bắt đầu hoặc đang hoàn tất.
+- **Ổn định quay video, chỉnh sửa ảnh, chụp đa màn hình & hotkey (`src/recorder/mod.rs`, `src/editor/mod.rs`, `src/capture/mod.rs`, `src/tray/mod.rs`):**
+  - Bọc luồng quay MP4 và GIF trong closure xử lý lỗi thống nhất, tự xoá file tạm khi lỗi trong vòng ghi hình; giải phóng `first_img` sớm sau khi encode frame đầu tiên của MP4.
+  - Bổ sung kiểm tra `is_finite()` cho tọa độ, bán kính, độ dày nét khi rasterize annotation; giới hạn số bước `draw_thick_line` (`clamp(1.0, 32_768.0)`); fast-path `blend_pixel` cho alpha `0`/`255`.
+  - Chuyển `imageops::overlay()` sang `imageops::replace()` khi ghép nhiều màn hình và dùng phép tính `saturating_add`/`saturating_sub` tránh tràn số.
+  - Chuẩn hoá tên phím đặc biệt không phân biệt hoa/thường trong `parse_hotkey_spec` (`Space`, `ArrowUp`, `BracketLeft`, `Backquote`...), báo `invalid` cho hotkey sai định dạng và bổ sung unit test.
+  - Cứng hóa `parse_hex_rgb` kiểm tra `is_ascii()` để tránh panic trên chuỗi UTF-8 đa byte (kèm unit test).
+- **An toàn cấu hình & chuẩn hoá đường dẫn Upload (`src/storage/mod.rs`, `src/uploader/mod.rs`):**
+  - Thay `load_config()` bằng `load_config_with_warnings()`: tự backup file cấu hình lỗi JSON sang `RustyShot.json.corrupt` và hiển thị cảnh báo qua toast lúc khởi động nếu file lỗi hoặc không giải mã được mật khẩu đã lưu; đặt quyền `0o600` trên Unix sau khi ghi config; giới hạn vòng đặt tên file trùng (`<= 10_000`) và báo lỗi rõ ràng.
+  - Bổ sung `strip_ipv6_brackets()` và `normalize_remote_dir()` (chuẩn hoá `\\`, `.`, `~`, `~/`) đồng bộ cho FTP/FTPS và SFTP; báo lỗi chi tiết khi `ensure_sftp_dir()` thất bại; tự xoá file SFTP dở dang khi lỗi truyền/flush.
+  - Thêm unit test cho `build_remote_path`, `strip_ipv6_brackets`, và `test_load_corrupt_config_backs_up_and_warns`.
+- **Kiểm chứng:** `18/18` unit tests pass; Clippy nghiêm ngặt (`-D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::todo -W clippy::indexing_slicing -W clippy::correctness -W clippy::suspicious`) 0 warning trên cả Linux và `x86_64-pc-windows-gnu`; smoke test Linux `xvfb-run` ổn định; Windows release binary `RustyShot-v0.41.exe` (`16,127,488` bytes, stripped, chỉ phụ thuộc DLL hệ thống Windows).
+
 ## [0.39] - 2026-12-20
 ### Tối ưu hiệu năng mã hóa video/ảnh, tiết kiệm CPU/RAM nền & tăng độ tin cậy lưu trữ/mạng
 - **Quay MP4 H.264 zero-copy + SIMD (`src/recorder/mod.rs`):**

@@ -233,9 +233,24 @@ impl StorageManager {
         &self.config_path
     }
 
-    pub fn load_config(&self) -> RustyShotConfig {
+    pub fn load_config_with_warnings(&self) -> (RustyShotConfig, Vec<String>) {
+        let mut warnings = Vec::new();
         let mut cfg: RustyShotConfig = match fs::read_to_string(&self.config_path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    if !raw.trim().is_empty() {
+                        let backup = self.config_path.with_extension("json.corrupt");
+                        if !backup.exists() {
+                            let _ = fs::copy(&self.config_path, &backup);
+                        }
+                        warnings.push(format!(
+                            "Config file was corrupted ({e}); backed up to RustyShot.json.corrupt and loaded defaults"
+                        ));
+                    }
+                    RustyShotConfig::default()
+                }
+            },
             Err(_) => RustyShotConfig::default(),
         };
         let mut needs_resave = false;
@@ -243,6 +258,11 @@ impl StorageManager {
             if cfg.ftp.password.starts_with("enc:v1:") {
                 if let Some(plain) = decrypt_secret(&cfg.ftp.password) {
                     cfg.ftp.password = plain;
+                } else {
+                    cfg.ftp.password.clear();
+                    warnings.push(
+                        "Saved FTP/SFTP password could not be decrypted on this machine — please re-enter it in Upload & FTP settings".to_string(),
+                    );
                 }
             } else {
                 // Upgrade legacy plaintext password on disk immediately
@@ -261,7 +281,7 @@ impl StorageManager {
         }
         let _ = fs::create_dir_all(cfg.save_dir.join("image"));
         let _ = fs::create_dir_all(cfg.save_dir.join("video"));
-        cfg
+        (cfg, warnings)
     }
 
     pub fn save_config(&self, cfg: &RustyShotConfig) -> Result<(), String> {
@@ -275,11 +295,20 @@ impl StorageManager {
         let json = serde_json::to_string_pretty(&to_save)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
         let tmp_path = self.config_path.with_extension("json.tmp");
-        if fs::write(&tmp_path, &json).is_ok() && fs::rename(&tmp_path, &self.config_path).is_ok() {
-            return Ok(());
+        let saved = if fs::write(&tmp_path, &json).is_ok()
+            && fs::rename(&tmp_path, &self.config_path).is_ok()
+        {
+            Ok(())
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(&self.config_path, json).map_err(|e| format!("Failed to write config: {e}"))
+        };
+        #[cfg(unix)]
+        if saved.is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.config_path, fs::Permissions::from_mode(0o600));
         }
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(&self.config_path, json).map_err(|e| format!("Failed to write config: {e}"))
+        saved
     }
 
     pub fn build_output_path(save_dir: &Path, fmt: ImageFormatChoice) -> Result<PathBuf, String> {
@@ -303,9 +332,12 @@ impl StorageManager {
         let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
         let mut candidate = save_dir.join(format!("{prefix}_{stamp}.{ext}"));
         let mut idx = 1u32;
-        while candidate.exists() {
+        while candidate.exists() && idx <= 10_000 {
             candidate = save_dir.join(format!("{prefix}_{stamp}_{idx}.{ext}"));
             idx += 1;
+        }
+        if candidate.exists() {
+            return Err("Could not allocate a unique output filename".to_string());
         }
         Ok(candidate)
     }
@@ -431,6 +463,22 @@ mod tests {
         assert_ne!(p1, p2);
         let name = p1.file_name().unwrap().to_string_lossy();
         assert_eq!(name, name.to_lowercase());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_corrupt_config_backs_up_and_warns() {
+        let dir = std::env::temp_dir().join("rustyshot_test_corrupt_cfg");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("RustyShot.json");
+        fs::write(&cfg_path, "{ not valid json").unwrap();
+        let mgr = StorageManager {
+            config_path: cfg_path,
+        };
+        let (_cfg, warnings) = mgr.load_config_with_warnings();
+        assert!(!warnings.is_empty());
+        assert!(dir.join("RustyShot.json.corrupt").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

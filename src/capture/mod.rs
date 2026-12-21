@@ -116,12 +116,12 @@ pub fn capture_all_monitors_composite() -> Result<ScreenCaptureResult, String> {
             primary_scale = scale;
         }
         if let Ok(img) = m.capture_image() {
-            let mw = img.width() as i32;
-            let mh = img.height() as i32;
+            let mw = img.width().min(i32::MAX as u32) as i32;
+            let mh = img.height().min(i32::MAX as u32) as i32;
             min_x = min_x.min(mx);
             min_y = min_y.min(my);
-            max_x = max_x.max(mx + mw);
-            max_y = max_y.max(my + mh);
+            max_x = max_x.max(mx.saturating_add(mw));
+            max_y = max_y.max(my.saturating_add(mh));
             captured.push((mx, my, scale, is_primary, img));
         }
     }
@@ -130,17 +130,17 @@ pub fn capture_all_monitors_composite() -> Result<ScreenCaptureResult, String> {
         return Err("Failed to capture any monitor".to_string());
     }
 
-    let total_w = (max_x - min_x).max(1) as u32;
-    let total_h = (max_y - min_y).max(1) as u32;
+    let total_w = max_x.saturating_sub(min_x).max(1) as u32;
+    let total_h = max_y.saturating_sub(min_y).max(1) as u32;
     let mut canvas: RgbaImage = ImageBuffer::from_pixel(total_w, total_h, Rgba([15, 18, 26, 255]));
     let mut bounds = Vec::with_capacity(captured.len());
 
     for (mx, my, scale, is_primary, img) in captured {
-        let ox = (mx - min_x).max(0) as u32;
-        let oy = (my - min_y).max(0) as u32;
+        let ox = mx.saturating_sub(min_x).max(0) as u32;
+        let oy = my.saturating_sub(min_y).max(0) as u32;
         let w = img.width();
         let h = img.height();
-        image::imageops::overlay(&mut canvas, &img, ox as i64, oy as i64);
+        image::imageops::replace(&mut canvas, &img, ox as i64, oy as i64);
         bounds.push(MonitorBounds {
             x: mx,
             y: my,

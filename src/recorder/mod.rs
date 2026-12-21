@@ -169,97 +169,124 @@ pub fn start_recording(
 
         match format {
             VideoFormatChoice::Mp4 => {
-                let file = File::create(&out_bg)
-                    .map_err(|e| format!("Failed to create MP4 file: {e}"))?;
-                let writer = BufWriter::new(file);
-                let mut mp4_rec = BuiltInMp4Writer::new(writer, width, height, fps)?;
-                mp4_rec.write_rgba_frame(&first_img, default_dur_ms)?;
-                frames_bg.fetch_add(1, Ordering::Relaxed);
-                let mut last_frame_at = Instant::now();
+                let mp4_res: Result<(), String> = (|| {
+                    let file = File::create(&out_bg)
+                        .map_err(|e| format!("Failed to create MP4 file: {e}"))?;
+                    let writer = BufWriter::new(file);
+                    let mut mp4_rec = BuiltInMp4Writer::new(writer, width, height, fps)?;
+                    mp4_rec.write_rgba_frame(&first_img, default_dur_ms)?;
+                    drop(first_img);
+                    frames_bg.fetch_add(1, Ordering::Relaxed);
+                    let mut last_frame_at = Instant::now();
+                    let mut loop_err: Option<String> = None;
 
-                while !stop_bg.load(Ordering::Relaxed) {
-                    if paused_bg.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(60));
-                        last_frame_at = Instant::now();
-                        continue;
-                    }
-                    let tick = Instant::now();
-                    if let Ok(frame_img) = capture_frame_fast(single_target, region) {
-                        let actual_dur_ms = (last_frame_at.elapsed().as_millis() as u32).clamp(16, 2000);
-                        last_frame_at = Instant::now();
-                        if mp4_rec.write_rgba_frame(&frame_img, actual_dur_ms).is_err() {
-                            break;
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        if paused_bg.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(60));
+                            last_frame_at = Instant::now();
+                            continue;
                         }
-                        elapsed_bg.fetch_add(actual_dur_ms as u64, Ordering::Relaxed);
-                        frames_bg.fetch_add(1, Ordering::Relaxed);
+                        let tick = Instant::now();
+                        if let Ok(frame_img) = capture_frame_fast(single_target, region) {
+                            let actual_dur_ms =
+                                (last_frame_at.elapsed().as_millis() as u32).clamp(16, 2000);
+                            last_frame_at = Instant::now();
+                            if let Err(e) = mp4_rec.write_rgba_frame(&frame_img, actual_dur_ms) {
+                                loop_err = Some(e);
+                                break;
+                            }
+                            elapsed_bg.fetch_add(actual_dur_ms as u64, Ordering::Relaxed);
+                            frames_bg.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let spent = tick.elapsed();
+                        if spent < interval {
+                            thread::sleep(interval - spent);
+                        }
                     }
-                    let spent = tick.elapsed();
-                    if spent < interval {
-                        thread::sleep(interval - spent);
+                    mp4_rec.finish()?;
+                    if let Some(err) = loop_err {
+                        return Err(err);
                     }
-                }
-                if let Err(e) = mp4_rec.finish() {
+                    Ok(())
+                })();
+                if let Err(e) = mp4_res {
                     let _ = std::fs::remove_file(&out_bg);
                     return Err(e);
                 }
             }
             VideoFormatChoice::Gif => {
-                let file = File::create(&out_bg)
-                    .map_err(|e| format!("Failed to create GIF file: {e}"))?;
-                let writer = BufWriter::new(file);
-                let mut encoder = GifEncoder::new_with_speed(writer, 10);
-                encoder
-                    .set_repeat(Repeat::Infinite)
-                    .map_err(|e| format!("GIF repeat error: {e}"))?;
+                let gif_res: Result<(), String> = (|| {
+                    let file = File::create(&out_bg)
+                        .map_err(|e| format!("Failed to create GIF file: {e}"))?;
+                    let writer = BufWriter::new(file);
+                    let mut encoder = GifEncoder::new_with_speed(writer, 10);
+                    encoder
+                        .set_repeat(Repeat::Infinite)
+                        .map_err(|e| format!("GIF repeat error: {e}"))?;
 
-                let init_delay_ms = default_dur_ms.max(20);
-                encoder
-                    .encode_frame(Frame::from_parts(
-                        first_img.clone(),
-                        0,
-                        0,
-                        Delay::from_numer_denom_ms(init_delay_ms, 1),
-                    ))
-                    .map_err(|e| format!("GIF encode error: {e}"))?;
-                frames_bg.fetch_add(1, Ordering::Relaxed);
-                let mut last_frame_at = Instant::now();
-
-                while !stop_bg.load(Ordering::Relaxed) {
-                    if paused_bg.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(60));
-                        last_frame_at = Instant::now();
-                        continue;
-                    }
-                    let tick = Instant::now();
-                    if let Ok(mut frame_img) = capture_frame_fast(single_target, region) {
-                        if frame_img.width() != width || frame_img.height() != height {
-                            frame_img = image::imageops::resize(
-                                &frame_img,
+                    let init_delay_ms = default_dur_ms.max(20);
+                    let first_gif_frame =
+                        if first_img.width() != width || first_img.height() != height {
+                            image::imageops::resize(
+                                &first_img,
                                 width,
                                 height,
                                 image::imageops::FilterType::Nearest,
-                            );
+                            )
+                        } else {
+                            first_img
+                        };
+                    encoder
+                        .encode_frame(Frame::from_parts(
+                            first_gif_frame,
+                            0,
+                            0,
+                            Delay::from_numer_denom_ms(init_delay_ms, 1),
+                        ))
+                        .map_err(|e| format!("GIF encode error: {e}"))?;
+                    frames_bg.fetch_add(1, Ordering::Relaxed);
+                    let mut last_frame_at = Instant::now();
+
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        if paused_bg.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(60));
+                            last_frame_at = Instant::now();
+                            continue;
                         }
-                        let actual_dur_ms = (last_frame_at.elapsed().as_millis() as u32).clamp(20, 2000);
-                        last_frame_at = Instant::now();
-                        if encoder
-                            .encode_frame(Frame::from_parts(
-                                frame_img,
-                                0,
-                                0,
-                                Delay::from_numer_denom_ms(actual_dur_ms, 1),
-                            ))
-                            .is_err()
-                        {
-                            break;
+                        let tick = Instant::now();
+                        if let Ok(mut frame_img) = capture_frame_fast(single_target, region) {
+                            if frame_img.width() != width || frame_img.height() != height {
+                                frame_img = image::imageops::resize(
+                                    &frame_img,
+                                    width,
+                                    height,
+                                    image::imageops::FilterType::Nearest,
+                                );
+                            }
+                            let actual_dur_ms =
+                                (last_frame_at.elapsed().as_millis() as u32).clamp(20, 2000);
+                            last_frame_at = Instant::now();
+                            encoder
+                                .encode_frame(Frame::from_parts(
+                                    frame_img,
+                                    0,
+                                    0,
+                                    Delay::from_numer_denom_ms(actual_dur_ms, 1),
+                                ))
+                                .map_err(|e| format!("GIF encode error: {e}"))?;
+                            elapsed_bg.fetch_add(actual_dur_ms as u64, Ordering::Relaxed);
+                            frames_bg.fetch_add(1, Ordering::Relaxed);
                         }
-                        elapsed_bg.fetch_add(actual_dur_ms as u64, Ordering::Relaxed);
-                        frames_bg.fetch_add(1, Ordering::Relaxed);
+                        let spent = tick.elapsed();
+                        if spent < interval {
+                            thread::sleep(interval - spent);
+                        }
                     }
-                    let spent = tick.elapsed();
-                    if spent < interval {
-                        thread::sleep(interval - spent);
-                    }
+                    Ok(())
+                })();
+                if let Err(e) = gif_res {
+                    let _ = std::fs::remove_file(&out_bg);
+                    return Err(e);
                 }
             }
         }

@@ -169,18 +169,20 @@ impl HotkeyIdMap {
     }
 }
 
-pub fn poll_background_tray_and_hotkeys(
-    tray_ids: Option<&TrayIdMap>,
-    hk_ids: Option<&Arc<Mutex<HotkeyIdMap>>>,
-) -> Vec<TrayAction> {
-    let mut actions = Vec::new();
+pub fn install_event_handlers(
+    tray_ids: Option<TrayIdMap>,
+    hk_ids: Option<Arc<Mutex<HotkeyIdMap>>>,
+    tx: std::sync::mpsc::Sender<TrayAction>,
+) {
     if let Some(tmap) = tray_ids {
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+        let tx_menu = tx.clone();
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
             if let Some(act) = tmap.action_for(&ev.id) {
-                actions.push(act);
+                let _ = tx_menu.send(act);
             }
-        }
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+        }));
+        let tx_tray = tx.clone();
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
             if matches!(
                 ev,
                 TrayIconEvent::Click {
@@ -192,22 +194,20 @@ pub fn poll_background_tray_and_hotkeys(
                     ..
                 }
             ) {
-                actions.push(TrayAction::ShowApp);
+                let _ = tx_tray.send(TrayAction::ShowApp);
             }
-        }
+        }));
     }
-    if let Some(hk_lock) = hk_ids
-        && let Ok(map) = hk_lock.lock()
-    {
-        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
+    if let Some(hk_lock) = hk_ids {
+        GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
             if ev.state == HotKeyState::Pressed
+                && let Ok(map) = hk_lock.lock()
                 && let Some(act) = map.action_for(ev.id)
             {
-                actions.push(act);
+                let _ = tx.send(act);
             }
-        }
+        }));
     }
-    actions
 }
 
 impl TrayController {
@@ -298,6 +298,8 @@ impl HotkeyController {
                     notes.push(format!("Region ({region_spec}): {short}"));
                 }
             }
+        } else if !region_spec.trim().is_empty() {
+            notes.push(format!("Region ({region_spec}): invalid"));
         }
         if let Some(hk) = parse_hotkey_spec(fullscreen_spec) {
             match self.manager.register(hk) {
@@ -314,6 +316,8 @@ impl HotkeyController {
                     notes.push(format!("Fullscreen ({fullscreen_spec}): {short}"));
                 }
             }
+        } else if !fullscreen_spec.trim().is_empty() {
+            notes.push(format!("Fullscreen ({fullscreen_spec}): invalid"));
         }
         if let Some(hk) = parse_hotkey_spec(record_spec) {
             match self.manager.register(hk) {
@@ -330,6 +334,8 @@ impl HotkeyController {
                     notes.push(format!("Record ({record_spec}): {short}"));
                 }
             }
+        } else if !record_spec.trim().is_empty() {
+            notes.push(format!("Record ({record_spec}): invalid"));
         }
         if let Ok(mut ids) = self.shared_ids.lock() {
             ids.region_id = self.region_hk.map(|h| h.id());
@@ -345,9 +351,9 @@ impl HotkeyController {
 }
 
 pub fn parse_hotkey_spec(spec: &str) -> Option<HotKey> {
-    let parts: Vec<String> = spec
+    let parts: Vec<&str> = spec
         .split('+')
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
     if parts.is_empty() {
@@ -357,8 +363,9 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<HotKey> {
     let mut mods = Modifiers::empty();
     let mut key_code: Option<Code> = None;
 
-    for part in parts {
-        match part.as_str() {
+    for raw in parts {
+        let lower = raw.to_ascii_lowercase();
+        match lower.as_str() {
             "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "shift" => mods |= Modifiers::SHIFT,
             "alt" | "option" => mods |= Modifiers::ALT,
@@ -374,14 +381,42 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<HotKey> {
                     } else if ch.is_ascii_digit() {
                         format!("Digit{ch}")
                     } else {
-                        other.to_string()
+                        raw.to_string()
                     }
                 } else if let Some(rest) = other.strip_prefix('f')
+                    && !rest.is_empty()
                     && rest.chars().all(|c| c.is_ascii_digit())
                 {
                     format!("F{rest}")
                 } else {
-                    other.to_string()
+                    match lower.as_str() {
+                        "space" => "Space".to_string(),
+                        "tab" => "Tab".to_string(),
+                        "enter" => "Enter".to_string(),
+                        "backspace" => "Backspace".to_string(),
+                        "insert" => "Insert".to_string(),
+                        "delete" => "Delete".to_string(),
+                        "home" => "Home".to_string(),
+                        "end" => "End".to_string(),
+                        "pageup" => "PageUp".to_string(),
+                        "pagedown" => "PageDown".to_string(),
+                        "arrowup" => "ArrowUp".to_string(),
+                        "arrowdown" => "ArrowDown".to_string(),
+                        "arrowleft" => "ArrowLeft".to_string(),
+                        "arrowright" => "ArrowRight".to_string(),
+                        "minus" => "Minus".to_string(),
+                        "equal" => "Equal".to_string(),
+                        "bracketleft" => "BracketLeft".to_string(),
+                        "bracketright" => "BracketRight".to_string(),
+                        "backslash" => "Backslash".to_string(),
+                        "semicolon" => "Semicolon".to_string(),
+                        "quote" => "Quote".to_string(),
+                        "comma" => "Comma".to_string(),
+                        "period" => "Period".to_string(),
+                        "slash" => "Slash".to_string(),
+                        "backquote" => "Backquote".to_string(),
+                        _ => raw.to_string(),
+                    }
                 };
                 if let Ok(code) = Code::from_str(&candidate) {
                     key_code = Some(code);
@@ -404,6 +439,10 @@ mod tests {
         assert!(parse_hotkey_spec("Ctrl+Shift+S").is_some());
         assert!(parse_hotkey_spec("PrintScreen").is_some());
         assert!(parse_hotkey_spec("Alt+F1").is_some());
+        assert!(parse_hotkey_spec("Ctrl+Shift+Space").is_some());
+        assert!(parse_hotkey_spec("Ctrl+ArrowUp").is_some());
+        assert!(parse_hotkey_spec("Alt+BracketLeft").is_some());
+        assert!(parse_hotkey_spec("Ctrl+Backquote").is_some());
         assert!(parse_hotkey_spec("").is_none());
         assert!(parse_hotkey_spec("+++").is_none());
         assert!(parse_hotkey_spec("Ctrl+").is_none());
