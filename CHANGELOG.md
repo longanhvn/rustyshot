@@ -2,6 +2,33 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.46] - 2026-12-25
+### Tối ưu tốc độ thực thi, dung lượng binary & cập nhật README
+- **Tối ưu release profile (`Cargo.toml`):**
+  - Chuyển sang `lto = "thin"`, `codegen-units = 1`, `panic = "abort"` (kết hợp `opt-level = 3`, `strip = true`) để tăng tốc xử lý ảnh/video và giảm dung lượng file `.exe` portable mà vẫn giữ thời gian build nhanh.
+- **Tối ưu vòng lặp pixel nóng (`src/editor/mod.rs`, `src/tools/mod.rs`):**
+  - `apply_image_effects()`: copy nguyên hàng (`copy_from_slice`) cho phần ruột ảnh không trong suốt, chỉ chạy SDF + blend ở 4 góc bo tròn.
+  - `render_annotations_to_image()` (Spotlight): chuyển phép làm tối sang fixed-point integer (`keep_q >> 8`) và lọc trước các vùng Spotlight hoạt động theo từng dòng `py` trên raw byte slice.
+  - `frame_strip_mad()` (Scrolling Capture): đọc trực tiếp raw row slice thay vì `get_pixel` từng điểm.
+  - `stitch_strips()`: copy bulk từng dải ảnh bằng `copy_from_slice` thay vì `imageops::replace`.
+- **Tài liệu & UI (`README.md`, `src/app.rs`, `docs/screenshots/rustyshot-dashboard.png`):**
+  - Đồng bộ lại lưới thẻ thao tác tab **Capture** thành **3 × 4 đều nhau** (`Region Capture` / `Last Region` / `Fullscreen` / `Window`, `Record Full` / `Record Region` / `Color Picker` / `Ruler`, `OCR Text` / `Scan QR` / `Scroll Capture` / `Open / Paste`), rút gọn phụ đề `Record Full` để không cắt chữ ở cửa sổ `860×560`.
+  - Cập nhật đầy đủ `README.md` đến v0.46 và chụp lại ảnh giao diện Dashboard mới (`v0.46.0`).
+
+## [0.45] - 2026-12-25
+### Tối ưu hiệu năng, trải nghiệm OCR/QR & dọn nợ kỹ thuật
+- **Tối ưu Scrolling Capture (`src/tools/mod.rs`, `src/app.rs`):**
+  - Chuyển từ copy lại toàn bộ ảnh ghép sau mỗi frame (`O(n²)`) sang thu thập danh sách dải mới (`Vec<RgbaImage>`) và ghép 1 lần duy nhất (`stitch_strips`, `O(n)`).
+  - Thêm `ScrollStopReason` và `ScrollingCaptureResult` để báo rõ lý do dừng trên toast (`Đã chạm đáy`, `Người dùng dừng`, `Đạt giới hạn số frame`, `Đạt chiều cao tối đa (16,384 px)`, `Dừng (không khớp nội dung động)`, `Dừng (lỗi chụp màn hình)`).
+- **Tối ưu hiệu ứng ảnh 4K & đồng bộ Spotlight (`src/editor/mod.rs`):**
+  - `apply_image_effects()` bỏ qua tính SDF cho phần ruột ảnh ở cả pass đổ bóng, bo góc và viền (chỉ tính 4 góc / viền ngoài), tăng tốc mạnh trên ảnh 2K–4K.
+  - `paint_annotations_egui_with_bounds()` nâng cấp xem trước **nhiều vùng Spotlight** từ khung bao union sang phân hoạch dải ngang Y-band chính xác tuyệt đối, khớp từng pixel với ảnh xuất thật.
+- **Cửa sổ kết quả OCR / QR (`src/app.rs`):**
+  - Khi trích xuất OCR hoặc giải mã QR xong, ngoài việc tự copy clipboard và hiện toast ngắn, mở thêm popup `Text Result` hiển thị toàn bộ nội dung (sửa được) kèm nút **Copy**, **Save .txt** (tên file chữ thường) và **Open Link** nếu chứa URL `http://`/`https://`.
+- **Bảo mật mặc định & dọn nợ kỹ thuật (`src/storage/mod.rs`, `src/capture/mod.rs`, `src/recorder/mod.rs`):**
+  - Đổi mặc định `FtpConfig::ignore_tls_errors` từ `true` sang `false` (chỉ bỏ kiểm tra chứng chỉ TLS khi người dùng chủ động bật).
+  - Dọn toàn bộ warning `unwrap`/`expect`/`indexing_slicing` trong các unit test của `capture`, `recorder`, `storage` để `cargo clippy --all-targets` sạch 100%.
+
 ## [0.44] - 2026-12-25
 ### Đợt 3 học từ ShareX: OCR (Windows native), Quét mã QR & Chụp cuộn (Scrolling Capture)
 - **Trích xuất chữ — OCR (`src/tools/mod.rs`, `src/tray/mod.rs`, `src/app.rs`):**

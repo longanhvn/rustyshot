@@ -125,7 +125,7 @@ impl Default for FtpConfig {
             open_after_upload: false,
             protocol: UploadProtocol::Sftp,
             ftps_explicit: true,
-            ignore_tls_errors: true,
+            ignore_tls_errors: false,
             host: String::new(),
             port: 22,
             username: "anonymous".to_string(),
@@ -432,55 +432,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_roundtrip() {
+    fn test_config_roundtrip() -> Result<(), String> {
         let mut cfg = RustyShotConfig::default();
         assert_eq!(cfg.last_region, None);
+        assert!(!cfg.ftp.ignore_tls_errors);
         cfg.last_region = Some([10, 20, 300, 200]);
-        let json = serde_json::to_string(&cfg).expect("serialize");
-        let parsed: RustyShotConfig = serde_json::from_str(&json).expect("deserialize");
+        let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+        let parsed: RustyShotConfig = serde_json::from_str(&json).map_err(|e| e.to_string())?;
         assert_eq!(parsed.format, ImageFormatChoice::Png);
         assert_eq!(parsed.jpeg_quality, 92);
         assert!(parsed.auto_copy_clipboard);
         assert_eq!(parsed.last_region, Some([10, 20, 300, 200]));
         // Legacy JSON without last_region still loads with default None
-        let legacy: RustyShotConfig = serde_json::from_str("{}").expect("legacy deserialize");
+        let legacy: RustyShotConfig = serde_json::from_str("{}").map_err(|e| e.to_string())?;
         assert_eq!(legacy.last_region, None);
+        Ok(())
     }
 
     #[test]
-    fn test_password_encrypt_decrypt_roundtrip() {
+    fn test_password_encrypt_decrypt_roundtrip() -> Result<(), String> {
         let secret = "MySftpP@ssw0rd!2026";
         let enc = encrypt_secret(secret);
         assert!(enc.starts_with("enc:v1:"));
         assert!(!enc.contains(secret));
-        let dec = decrypt_secret(&enc).expect("decrypt");
+        let dec = decrypt_secret(&enc).ok_or_else(|| "decrypt failed".to_string())?;
         assert_eq!(dec, secret);
         // Malformed UTF-8 / non-hex must return None without panicking
         assert!(from_hex("áé").is_none());
         assert!(from_hex("zz").is_none());
         assert!(decrypt_secret("enc:v1:áé:îô").is_none());
+        Ok(())
     }
 
     #[test]
-    fn test_build_output_path_unique() {
+    fn test_build_output_path_unique() -> Result<(), String> {
         let dir = std::env::temp_dir().join("rustyshot_test_out");
         let _ = fs::remove_dir_all(&dir);
-        let p1 = StorageManager::build_output_path(&dir, ImageFormatChoice::Png).unwrap();
-        fs::write(&p1, b"x").unwrap();
-        let p2 = StorageManager::build_output_path(&dir, ImageFormatChoice::Png).unwrap();
+        let p1 = StorageManager::build_output_path(&dir, ImageFormatChoice::Png)?;
+        fs::write(&p1, b"x").map_err(|e| e.to_string())?;
+        let p2 = StorageManager::build_output_path(&dir, ImageFormatChoice::Png)?;
         assert_ne!(p1, p2);
-        let name = p1.file_name().unwrap().to_string_lossy();
+        let name = p1
+            .file_name()
+            .ok_or_else(|| "missing filename".to_string())?
+            .to_string_lossy();
         assert_eq!(name, name.to_lowercase());
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn test_load_corrupt_config_backs_up_and_warns() {
+    fn test_load_corrupt_config_backs_up_and_warns() -> Result<(), String> {
         let dir = std::env::temp_dir().join("rustyshot_test_corrupt_cfg");
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let cfg_path = dir.join("RustyShot.json");
-        fs::write(&cfg_path, "{ not valid json").unwrap();
+        fs::write(&cfg_path, "{ not valid json").map_err(|e| e.to_string())?;
         let mgr = StorageManager {
             config_path: cfg_path,
         };
@@ -488,5 +495,6 @@ mod tests {
         assert!(!warnings.is_empty());
         assert!(dir.join("RustyShot.json.corrupt").exists());
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

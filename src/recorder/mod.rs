@@ -514,24 +514,29 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_builtin_mp4_encoding_writes_valid_mp4() {
+    fn test_builtin_mp4_encoding_writes_valid_mp4() -> Result<(), String> {
         let buf = Cursor::new(Vec::new());
-        let mut rec = BuiltInMp4Writer::new(buf, 64, 64, 15).expect("encoder init");
+        let mut rec = BuiltInMp4Writer::new(buf, 64, 64, 15)?;
         let img = RgbaImage::from_pixel(64, 64, image::Rgba([56, 189, 248, 255]));
         for _ in 0..3 {
-            rec.write_rgba_frame(&img, 66).expect("write frame");
+            rec.write_rgba_frame(&img, 66)?;
         }
-        let mut mp4_writer = rec.mp4.take().expect("mp4 writer initialized");
-        mp4_writer.write_end().expect("finalize");
+        let mut mp4_writer = rec
+            .mp4
+            .take()
+            .ok_or_else(|| "mp4 writer initialized".to_string())?;
+        mp4_writer.write_end().map_err(|e| e.to_string())?;
         let out = mp4_writer.into_writer().into_inner();
         assert!(out.len() > 200);
-        assert_eq!(&out[4..8], b"ftyp");
+        assert_eq!(out.get(4..8), Some(b"ftyp".as_slice()));
+        Ok(())
     }
 
     #[test]
-    fn test_builtin_mp4_finish_without_frames_errors() {
+    fn test_builtin_mp4_finish_without_frames_errors() -> Result<(), String> {
         let buf = Cursor::new(Vec::new());
-        let rec = BuiltInMp4Writer::new(buf, 64, 64, 15).expect("encoder init");
+        let rec = BuiltInMp4Writer::new(buf, 64, 64, 15)?;
         assert!(rec.finish().is_err());
+        Ok(())
     }
 }

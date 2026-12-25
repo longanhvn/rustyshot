@@ -1,6 +1,6 @@
 [package]
 name = "rustyshot"
-version = "0.44.0"
+version = "0.46.0"
 edition = "2024"
 description = "Fast, lightweight, cross-platform screenshot, screen recorder & annotation tool written in pure Rust"
 license = "MIT"
@@ -41,3 +41,5 @@ gtk = "0.18"
 strip = true
 lto = "thin"
 opt-level = 3
+codegen-units = 1
+panic = "abort"

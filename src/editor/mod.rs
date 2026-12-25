@@ -206,30 +206,71 @@ pub fn paint_annotations_egui_with_bounds(
     {
         let full = Rect::from_min_size(origin, vec2(iw * zoom, ih * zoom));
         let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 145);
-        // Simple fast cutout using first spotlight; for multiple spotlights show all bright outlines
-        if spotlights.len() == 1
-            && let Some(&sr) = spotlights.first()
+        // Exact cutout for 1 or many spotlights via horizontal Y-band partitioning
+        let clamped: Vec<Rect> = spotlights
+            .iter()
+            .filter_map(|sr| {
+                let c = sr.intersect(full);
+                if c.is_positive() { Some(c) } else { None }
+            })
+            .collect();
+        if clamped.len() == 1
+            && let Some(&sr) = clamped.first()
         {
-            let sr = sr.intersect(full);
-            if sr.is_positive() {
-                painter.rect_filled(Rect::from_min_max(full.min, pos2(full.max.x, sr.min.y)), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.max.y), full.max), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.min.y), pos2(sr.min.x, sr.max.y)), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(sr.max.x, sr.min.y), pos2(full.max.x, sr.max.y)), 0.0, dim);
+            painter.rect_filled(Rect::from_min_max(full.min, pos2(full.max.x, sr.min.y)), 0.0, dim);
+            painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.max.y), full.max), 0.0, dim);
+            painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.min.y), pos2(sr.min.x, sr.max.y)), 0.0, dim);
+            painter.rect_filled(Rect::from_min_max(pos2(sr.max.x, sr.min.y), pos2(full.max.x, sr.max.y)), 0.0, dim);
+        } else if !clamped.is_empty() {
+            let mut ys: Vec<f32> = Vec::with_capacity(clamped.len() * 2 + 2);
+            ys.push(full.min.y);
+            ys.push(full.max.y);
+            for sr in &clamped {
+                ys.push(sr.min.y);
+                ys.push(sr.max.y);
             }
-        } else {
-            // Multiple spotlights: draw dim overlay across strips outside their bounding union
-            // (exported pixels handle exact per-rect union cutout accurately)
-            let mut union = Rect::NOTHING;
-            for sr in &spotlights {
-                union = union.union(*sr);
-            }
-            let union = union.intersect(full);
-            if union.is_positive() {
-                painter.rect_filled(Rect::from_min_max(full.min, pos2(full.max.x, union.min.y)), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, union.max.y), full.max), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, union.min.y), pos2(union.min.x, union.max.y)), 0.0, dim);
-                painter.rect_filled(Rect::from_min_max(pos2(union.max.x, union.min.y), pos2(full.max.x, union.max.y)), 0.0, dim);
+            ys.sort_by(|a, b| a.total_cmp(b));
+            ys.dedup_by(|a, b| (*a - *b).abs() < 0.25);
+            for band in ys.windows(2) {
+                let (Some(&y0), Some(&y1)) = (band.first(), band.get(1)) else {
+                    continue;
+                };
+                if y1 - y0 < 0.25 {
+                    continue;
+                }
+                let ym = (y0 + y1) * 0.5;
+                let mut xs: Vec<(f32, f32)> = clamped
+                    .iter()
+                    .filter(|sr| sr.min.y <= ym && sr.max.y >= ym)
+                    .map(|sr| (sr.min.x, sr.max.x))
+                    .collect();
+                if xs.is_empty() {
+                    painter.rect_filled(
+                        Rect::from_min_max(pos2(full.min.x, y0), pos2(full.max.x, y1)),
+                        0.0,
+                        dim,
+                    );
+                    continue;
+                }
+                xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut cur_x = full.min.x;
+                for (lx, rx) in xs {
+                    if lx > cur_x + 0.25 {
+                        painter.rect_filled(
+                            Rect::from_min_max(pos2(cur_x, y0), pos2(lx, y1)),
+                            0.0,
+                            dim,
+                        );
+                    }
+                    cur_x = cur_x.max(rx);
+                }
+                if full.max.x > cur_x + 0.25 {
+                    painter.rect_filled(
+                        Rect::from_min_max(pos2(cur_x, y0), pos2(full.max.x, y1)),
+                        0.0,
+                        dim,
+                    );
+                }
             }
         }
     }
@@ -468,17 +509,40 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
         let img_w = out.width();
         let img_h = out.height();
         let dim_a = 145.0 / 255.0_f32;
-        let keep = 1.0 - dim_a;
+        let keep_q = ((1.0 - dim_a) * 256.0).round() as u32;
+        let stride = (img_w as usize) * 4;
+        let raw = out.as_mut();
+        let mut active_x: Vec<(u32, u32)> = Vec::with_capacity(spotlight_rects.len());
         for py in 0..img_h {
-            for px in 0..img_w {
-                let inside = spotlight_rects
-                    .iter()
-                    .any(|([x0, y0, x1, y1], _)| px >= *x0 && px < *x1 && py >= *y0 && py < *y1);
-                if !inside {
-                    let p = out.get_pixel_mut(px, py);
-                    p.0[0] = (p.0[0] as f32 * keep).round() as u8;
-                    p.0[1] = (p.0[1] as f32 * keep).round() as u8;
-                    p.0[2] = (p.0[2] as f32 * keep).round() as u8;
+            active_x.clear();
+            for ([x0, y0, x1, y1], _) in &spotlight_rects {
+                if py >= *y0 && py < *y1 {
+                    active_x.push((*x0, *x1));
+                }
+            }
+            let row_start = (py as usize) * stride;
+            let Some(row) = raw.get_mut(row_start..row_start + stride) else {
+                break;
+            };
+            if active_x.is_empty() {
+                for px in row.chunks_exact_mut(4) {
+                    if let [r, g, b, _] = px {
+                        *r = ((*r as u32 * keep_q + 128) >> 8) as u8;
+                        *g = ((*g as u32 * keep_q + 128) >> 8) as u8;
+                        *b = ((*b as u32 * keep_q + 128) >> 8) as u8;
+                    }
+                }
+            } else {
+                for (px_idx, px) in row.chunks_exact_mut(4).enumerate() {
+                    let px_u = px_idx as u32;
+                    let inside = active_x.iter().any(|(x0, x1)| px_u >= *x0 && px_u < *x1);
+                    if !inside
+                        && let [r, g, b, _] = px
+                    {
+                        *r = ((*r as u32 * keep_q + 128) >> 8) as u8;
+                        *g = ((*g as u32 * keep_q + 128) >> 8) as u8;
+                        *b = ((*b as u32 * keep_q + 128) >> 8) as u8;
+                    }
                 }
             }
         }
@@ -641,14 +705,30 @@ pub fn apply_image_effects(img: &RgbaImage, fx: &ImageEffects) -> RgbaImage {
     let cx = img_x0 + hx;
     let cy = img_y0 + hy;
 
-    // 1. Soft drop shadow behind the rounded image rectangle
+    // 1. Soft drop shadow behind the rounded image rectangle (skip strictly interior pixels)
     if fx.shadow_enabled {
         let shadow_y_off = 6.0_f32;
         let shadow_spread = 16.0_f32;
         let scy = cy + shadow_y_off;
-        for py in 0..out_h {
+        let s_min_x = (img_x0 - shadow_spread).floor().max(0.0) as u32;
+        let s_max_x = (img_x0 + w as f32 + shadow_spread).ceil().min(out_w as f32) as u32;
+        let s_min_y = (img_y0 + shadow_y_off - shadow_spread).floor().max(0.0) as u32;
+        let s_max_y = (img_y0 + shadow_y_off + h as f32 + shadow_spread)
+            .ceil()
+            .min(out_h as f32) as u32;
+        let inner_inset = r.ceil() as u32 + 1;
+        let inner_x0 = pad.saturating_add(inner_inset);
+        let inner_x1 = pad.saturating_add(w.saturating_sub(inner_inset));
+        let inner_y0 = pad.saturating_add(inner_inset);
+        let inner_y1 = pad.saturating_add(h.saturating_sub(inner_inset));
+        for py in s_min_y..s_max_y {
             let fy = py as f32 + 0.5;
-            for px in 0..out_w {
+            let row_in_interior = py >= inner_y0 && py < inner_y1;
+            for px in s_min_x..s_max_x {
+                // Skip pixels completely covered by the foreground image body
+                if row_in_interior && px >= inner_x0 && px < inner_x1 {
+                    continue;
+                }
                 let fx_p = px as f32 + 0.5;
                 let d = rounded_rect_sdf(fx_p, fy, cx, scy, hx, hy, r);
                 if d < shadow_spread {
@@ -663,37 +743,76 @@ pub fn apply_image_effects(img: &RgbaImage, fx: &ImageEffects) -> RgbaImage {
         }
     }
 
-    // 2. Copy image pixels clipped to anti-aliased rounded rect
+    // 2. Copy image pixels clipped to anti-aliased rounded rect (row memcpy for interior, SDF only in 4 corners)
+    let corner_span = if r <= 0.5 { 0 } else { r.ceil() as u32 + 1 };
+    let cx_end = w.saturating_sub(corner_span);
+    let cy_end = h.saturating_sub(corner_span);
+    let src_raw = img.as_raw();
+    let src_stride = (w as usize) * 4;
+    let dst_stride = (out_w as usize) * 4;
+    let pad_bytes = (pad as usize) * 4;
+    let has_any_transparency = src_raw.chunks_exact(4).any(|p| matches!(p, [_, _, _, a] if *a < 255));
     for py in 0..h {
         let dst_y = pad.saturating_add(py);
+        let in_corner_y = py < corner_span || py >= cy_end;
+        if !has_any_transparency && !in_corner_y {
+            let s0 = (py as usize) * src_stride;
+            let d0 = (dst_y as usize) * dst_stride + pad_bytes;
+            if let (Some(src_row), Some(dst_row)) = (
+                src_raw.get(s0..s0 + src_stride),
+                out.as_mut().get_mut(d0..d0 + src_stride),
+            ) {
+                dst_row.copy_from_slice(src_row);
+                continue;
+            }
+        }
+        if !has_any_transparency && in_corner_y && cx_end > corner_span {
+            let mid_start = (corner_span as usize) * 4;
+            let mid_len = ((cx_end - corner_span) as usize) * 4;
+            let s0 = (py as usize) * src_stride + mid_start;
+            let d0 = (dst_y as usize) * dst_stride + pad_bytes + mid_start;
+            if let (Some(src_mid), Some(dst_mid)) = (
+                src_raw.get(s0..s0 + mid_len),
+                out.as_mut().get_mut(d0..d0 + mid_len),
+            ) {
+                dst_mid.copy_from_slice(src_mid);
+            }
+        }
         let fy = dst_y as f32 + 0.5;
-        for px in 0..w {
-            let dst_x = pad.saturating_add(px);
-            let src = *img.get_pixel(px, py);
-            if r <= 0.5 {
-                blend_pixel(&mut out, dst_x as i32, dst_y as i32, src);
-            } else {
-                let fx_p = dst_x as f32 + 0.5;
-                let d = rounded_rect_sdf(fx_p, fy, cx, cy, hx, hy, r);
-                if d <= -0.5 {
+        let x_start_end: &[(u32, u32)] = if !has_any_transparency && in_corner_y && cx_end > corner_span {
+            &[(0, corner_span), (cx_end, w)]
+        } else {
+            &[(0, w)]
+        };
+        for &(x_lo, x_hi) in x_start_end {
+            for px in x_lo..x_hi {
+                let dst_x = pad.saturating_add(px);
+                let src = *img.get_pixel(px, py);
+                if !in_corner_y || (px >= corner_span && px < cx_end) {
                     blend_pixel(&mut out, dst_x as i32, dst_y as i32, src);
-                } else if d < 0.5 {
-                    let cov = (0.5 - d).clamp(0.0, 1.0);
-                    let a = (src.0[3] as f32 * cov).round() as u8;
-                    if a > 0 {
-                        blend_pixel(
-                            &mut out,
-                            dst_x as i32,
-                            dst_y as i32,
-                            Rgba([src.0[0], src.0[1], src.0[2], a]),
-                        );
+                } else {
+                    let fx_p = dst_x as f32 + 0.5;
+                    let d = rounded_rect_sdf(fx_p, fy, cx, cy, hx, hy, r);
+                    if d <= -0.5 {
+                        blend_pixel(&mut out, dst_x as i32, dst_y as i32, src);
+                    } else if d < 0.5 {
+                        let cov = (0.5 - d).clamp(0.0, 1.0);
+                        let a = (src.0[3] as f32 * cov).round() as u8;
+                        if a > 0 {
+                            blend_pixel(
+                                &mut out,
+                                dst_x as i32,
+                                dst_y as i32,
+                                Rgba([src.0[0], src.0[1], src.0[2], a]),
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    // 3. Anti-aliased rounded border around the image
+    // 3. Anti-aliased rounded border around the image (skip strictly interior pixels)
     if bw > 0.25 {
         let bcol = fx.border_color;
         let half_b = bw * 0.5;
@@ -701,9 +820,18 @@ pub fn apply_image_effects(img: &RgbaImage, fx: &ImageEffects) -> RgbaImage {
         let max_x = (pad as f32 + w as f32 + bw + 1.0).ceil().min(out_w as f32) as u32;
         let min_y = (pad as f32 - bw - 1.0).floor().max(0.0) as u32;
         let max_y = (pad as f32 + h as f32 + bw + 1.0).ceil().min(out_h as f32) as u32;
+        let skip_inset = (r.max(0.0) + half_b + 2.0).ceil() as u32;
+        let skip_x0 = pad.saturating_add(skip_inset);
+        let skip_x1 = pad.saturating_add(w.saturating_sub(skip_inset));
+        let skip_y0 = pad.saturating_add(skip_inset);
+        let skip_y1 = pad.saturating_add(h.saturating_sub(skip_inset));
         for py in min_y..max_y {
             let fy = py as f32 + 0.5;
+            let row_in_interior = py >= skip_y0 && py < skip_y1;
             for px in min_x..max_x {
+                if row_in_interior && px >= skip_x0 && px < skip_x1 {
+                    continue;
+                }
                 let fx_p = px as f32 + 0.5;
                 let d = rounded_rect_sdf(fx_p, fy, cx, cy, hx, hy, r).abs();
                 let cov = (half_b + 0.5 - d).clamp(0.0, 1.0);

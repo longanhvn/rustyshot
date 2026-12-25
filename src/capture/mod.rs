@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fast_blur_and_jpeg_save() {
+    fn test_fast_blur_and_jpeg_save() -> Result<(), String> {
         let mut img: RgbaImage = ImageBuffer::from_pixel(32, 32, Rgba([10, 20, 30, 255]));
         for y in 8..24 {
             for x in 8..24 {
@@ -461,8 +461,10 @@ mod tests {
         assert_eq!(img.dimensions(), (32, 32));
         let path = std::env::temp_dir().join("rustyshot_test_jpeg_opt.jpg");
         let _ = std::fs::remove_file(&path);
-        save_image_to_file(&img, &path, ImageFormatChoice::Jpeg, 85).expect("save jpeg");
-        assert!(std::fs::metadata(&path).expect("meta").len() > 100);
+        save_image_to_file(&img, &path, ImageFormatChoice::Jpeg, 85)?;
+        let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+        assert!(len > 100);
         let _ = std::fs::remove_file(&path);
+        Ok(())
     }
 }

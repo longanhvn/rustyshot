@@ -704,6 +704,7 @@ pub struct RustyShotApp {
     upload_rx: Option<mpsc::Receiver<UploadRxPayload>>,
     ocr_rx: Option<mpsc::Receiver<Result<String, String>>>,
     active_scroll: Option<ScrollingCaptureHandle>,
+    text_result_modal: Option<(String, String)>,
     upload_banner: Option<UploadBannerState>,
     ftp_test_status: Option<String>,
     capturing_hotkey: Option<HotkeyTarget>,
@@ -936,6 +937,7 @@ impl RustyShotApp {
             upload_rx: None,
             ocr_rx: None,
             active_scroll: None,
+            text_result_modal: None,
             upload_banner: None,
             ftp_test_status: None,
             capturing_hotkey: None,
@@ -1948,6 +1950,8 @@ impl RustyShotApp {
                 let preview: String = text.chars().take(60).collect();
                 let suffix = if text.chars().count() > 60 { "..." } else { "" };
                 self.set_toast(format!("QR copied: {preview}{suffix}"));
+                let title = tr(self.config.language, "QR Code Result", "Kết quả quét QR").to_string();
+                self.text_result_modal = Some((title, text));
             }
             Err(e) => {
                 self.set_toast(e);
@@ -2596,12 +2600,13 @@ impl RustyShotApp {
                     let avail_w = ui.available_width();
                     let cols1 = if avail_w >= 540.0 {
                         4.0
-                    } else if avail_w >= 340.0 {
+                    } else if avail_w >= 300.0 {
                         2.0
                     } else {
                         1.0
                     };
-                    let card_w = ((avail_w - 10.0 * (cols1 - 1.0)) / cols1).max(125.0);
+                    // Small safety margin prevents horizontal_wrapped from kicking the last card to a new line due to rounding
+                    let card_w = ((avail_w - 10.0 * (cols1 - 1.0) - 2.0) / cols1).max(125.0);
                     // Row 1: Screenshot actions
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
@@ -2656,24 +2661,12 @@ impl RustyShotApp {
                         }
                     });
                     ui.add_space(8.0);
-                    // Row 2: Record Full, Record Region, Color Picker, Ruler, Paste/Open
-                    let avail_w2 = ui.available_width();
-                    let cols2 = if avail_w2 >= 660.0 {
-                        5.0
-                    } else if avail_w2 >= 400.0 {
-                        3.0
-                    } else if avail_w2 >= 270.0 {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                    let card_w4 = ((avail_w2 - 10.0 * (cols2 - 1.0)) / cols2).max(120.0);
+                    // Row 2: Record Full, Record Region, Color Picker, Ruler (aligned 4-column grid)
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                         let rec_sub = format!(
-                            "{} · {}fps ({})",
+                            "{} · {}",
                             self.config.video_format.extension().to_uppercase(),
-                            self.config.video_fps,
                             self.config.record_hotkey
                         );
                         if capture_card_btn(
@@ -2681,7 +2674,7 @@ impl RustyShotApp {
                             tr(lang, "🎬 Record Full", "🎬 Quay toàn màn"),
                             &rec_sub,
                             Color32::from_rgb(239, 68, 68),
-                            card_w4,
+                            card_w,
                         )
                         .clicked()
                         {
@@ -2692,7 +2685,7 @@ impl RustyShotApp {
                             tr(lang, "✂ Record Region", "✂ Quay theo vùng"),
                             tr(lang, "Select area & Rec", "Chọn vùng & Quay"),
                             Color32::from_rgb(244, 63, 94),
-                            card_w4,
+                            card_w,
                         )
                         .clicked()
                         {
@@ -2703,7 +2696,7 @@ impl RustyShotApp {
                             tr(lang, "🎨 Color Picker", "🎨 Lấy mã màu"),
                             tr(lang, "Pick pixel HEX/RGB", "Chấm màu HEX/RGB"),
                             Color32::from_rgb(245, 158, 11),
-                            card_w4,
+                            card_w,
                         )
                         .clicked()
                         {
@@ -2714,42 +2707,16 @@ impl RustyShotApp {
                             tr(lang, "📏 Ruler", "📏 Thước đo"),
                             tr(lang, "Measure px / angle", "Đo khoảng cách px"),
                             Color32::from_rgb(20, 184, 166),
-                            card_w4,
+                            card_w,
                         )
                         .clicked()
                         {
                             self.trigger_capture(ctx, TrayAction::Ruler);
                         }
-                        if capture_card_btn(
-                            ui,
-                            tr(lang, "🖼 Open / Paste", "🖼 Mở / Dán ảnh"),
-                            tr(lang, "File or Ctrl+V", "Chọn file hoặc Ctrl+V"),
-                            Color32::from_rgb(34, 197, 94),
-                            card_w4,
-                        )
-                        .clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Images", &["png", "jpg", "jpeg"])
-                                .pick_file()
-                        {
-                            match image::open(&path) {
-                                Ok(dyn_img) => self.open_in_editor(ctx, dyn_img.to_rgba8()),
-                                Err(e) => self.set_toast(format!("Failed to open image: {e}")),
-                            }
-                        }
                     });
 
                     ui.add_space(8.0);
-                    // Row 3: OCR, Scan QR, Scrolling Capture
-                    let avail_w3 = ui.available_width();
-                    let cols3 = if avail_w3 >= 420.0 {
-                        3.0
-                    } else if avail_w3 >= 270.0 {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                    let card_w3 = ((avail_w3 - 10.0 * (cols3 - 1.0)) / cols3).max(125.0);
+                    // Row 3: OCR, Scan QR, Scrolling Capture, Open / Paste (aligned 4-column grid)
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                         if capture_card_btn(
@@ -2757,7 +2724,7 @@ impl RustyShotApp {
                             tr(lang, "🔤 OCR Text", "🔤 Trích chữ OCR"),
                             tr(lang, "Extract & copy text", "Chọn vùng copy chữ"),
                             Color32::from_rgb(99, 102, 241),
-                            card_w3,
+                            card_w,
                         )
                         .clicked()
                         {
@@ -2768,7 +2735,7 @@ impl RustyShotApp {
                             tr(lang, "📷 Scan QR", "📷 Quét mã QR"),
                             tr(lang, "Decode QR to clipboard", "Giải mã QR & copy"),
                             Color32::from_rgb(16, 185, 129),
-                            card_w3,
+                            card_w,
                         )
                         .clicked()
                         {
@@ -2784,7 +2751,7 @@ impl RustyShotApp {
                             tr(lang, "📜 Scroll Capture", "📜 Chụp cuộn"),
                             &scroll_sub,
                             Color32::from_rgb(14, 116, 144),
-                            card_w3,
+                            card_w,
                         )
                         .clicked()
                         {
@@ -2792,6 +2759,23 @@ impl RustyShotApp {
                                 sc.request_stop();
                             } else {
                                 self.trigger_capture(ctx, TrayAction::ScrollingCapture);
+                            }
+                        }
+                        if capture_card_btn(
+                            ui,
+                            tr(lang, "🖼 Open / Paste", "🖼 Mở / Dán ảnh"),
+                            tr(lang, "File or Ctrl+V", "Chọn file hoặc Ctrl+V"),
+                            Color32::from_rgb(34, 197, 94),
+                            card_w,
+                        )
+                        .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Images", &["png", "jpg", "jpeg"])
+                                .pick_file()
+                        {
+                            match image::open(&path) {
+                                Ok(dyn_img) => self.open_in_editor(ctx, dyn_img.to_rgba8()),
+                                Err(e) => self.set_toast(format!("Failed to open image: {e}")),
                             }
                         }
                     });
@@ -5602,6 +5586,11 @@ impl eframe::App for RustyShotApp {
                             .take(48)
                             .collect();
                         self.set_toast(format!("OCR copied ({char_count} chars): {preview}"));
+                        let title = format!(
+                            "{} ({char_count})",
+                            tr(self.config.language, "OCR Text Result", "Kết quả OCR")
+                        );
+                        self.text_result_modal = Some((title, text));
                     }
                     Err(e) => self.set_toast(e),
                 }
@@ -5622,9 +5611,16 @@ impl eframe::App for RustyShotApp {
                 self.active_scroll = None;
                 self.restore_window_visibility_after_capture(ctx);
                 match res {
-                    Ok(img) => {
+                    Ok(sc) => {
+                        let vi = matches!(self.config.language, AppLanguage::Vietnamese);
+                        let h = sc.image.height();
+                        let reason = sc.stop_reason.label(vi);
                         let open_ed = self.config.after_capture_open_editor;
-                        self.finalize_captured_image(ctx, img, "scroll", open_ed);
+                        self.finalize_captured_image(ctx, sc.image, "scroll", open_ed);
+                        self.set_toast(format!(
+                            "Scroll: {}f · {h}px — {reason}",
+                            sc.frames
+                        ));
                         if open_ed && cfg!(target_os = "windows") && self.hwnd != 0 {
                             self.window_hidden_in_tray = false;
                             win32_show_noactivate(self.hwnd);
@@ -5834,6 +5830,91 @@ impl eframe::App for RustyShotApp {
                 }
             } else {
                 self.status_toast = None;
+            }
+        }
+
+        // Floating OCR / QR result popup window
+        if let Some((modal_title, mut modal_text)) = self.text_result_modal.take() {
+            let mut keep_open = true;
+            let mut toast_msg: Option<String> = None;
+            let lang = self.config.language;
+            let first_url = modal_text
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+                .map(str::to_string);
+
+            egui::Window::new(modal_title.as_str())
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([460.0, 260.0])
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut modal_text)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(8)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(tr(lang, "📋 Copy", "📋 Sao chép"))
+                            .clicked()
+                        {
+                            let _ = copy_text_to_clipboard(&modal_text);
+                            toast_msg = Some(
+                                tr(lang, "Copied text to clipboard", "Đã sao chép văn bản")
+                                    .to_string(),
+                            );
+                        }
+                        if ui
+                            .button(tr(lang, "💾 Save .txt", "💾 Lưu .txt"))
+                            .clicked()
+                        {
+                            let fname = format!(
+                                "rustyshot_{}.txt",
+                                Local::now().format("%Y%m%d_%H%M%S")
+                            );
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name(&fname)
+                                .add_filter("Text", &["txt"])
+                                .save_file()
+                            {
+                                match std::fs::write(&path, modal_text.as_bytes()) {
+                                    Ok(()) => {
+                                        let name = path
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy();
+                                        toast_msg = Some(format!("Saved {name}"));
+                                    }
+                                    Err(e) => {
+                                        toast_msg = Some(format!("Save error: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref url) = first_url
+                            && ui
+                                .button(tr(lang, "🌐 Open Link", "🌐 Mở liên kết"))
+                                .clicked()
+                        {
+                            open_url_in_os(url);
+                        }
+                    });
+                });
+
+            if let Some(msg) = toast_msg {
+                self.set_toast(msg);
+            }
+            if keep_open {
+                self.text_result_modal = Some((modal_title, modal_text));
             }
         }
 
