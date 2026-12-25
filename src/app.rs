@@ -353,6 +353,57 @@ fn win32_focus_window(hwnd: isize) {
 fn win32_focus_window(_hwnd: isize) {}
 
 #[cfg(target_os = "windows")]
+fn win32_set_taskbar_hidden(hwnd: isize, hidden: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new_ex = if hidden {
+            (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        } else {
+            (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        };
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn win32_set_taskbar_hidden(_hwnd: isize, _hidden: bool) {}
+
+#[cfg(target_os = "windows")]
 fn win32_hide_window(hwnd: isize) {
     if hwnd == 0 {
         return;
@@ -1784,6 +1835,8 @@ impl RustyShotApp {
             if cfg!(target_os = "windows") && self.hwnd != 0 {
                 self.uncloak_countdown = 0;
                 win32_set_cloak(self.hwnd, true);
+                win32_hide_window(self.hwnd);
+                win32_set_taskbar_hidden(self.hwnd, true);
                 win32_show_noactivate(self.hwnd);
             } else if !was_hidden {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -1838,6 +1891,7 @@ impl RustyShotApp {
             self.window_hidden_in_tray = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             win32_hide_window(self.hwnd);
+            win32_set_taskbar_hidden(self.hwnd, false);
             win32_set_cloak(self.hwnd, false);
             self.release_idle_resources_for_tray();
         } else if self.restore_after_record {
@@ -1845,6 +1899,8 @@ impl RustyShotApp {
             self.window_hidden_in_tray = false;
             self.file_exists_cache.clear();
             self.thumb_failed.clear();
+            win32_hide_window(self.hwnd);
+            win32_set_taskbar_hidden(self.hwnd, false);
             win32_set_cloak(self.hwnd, false);
             win32_show_window(self.hwnd);
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -2045,7 +2101,10 @@ impl RustyShotApp {
         let rec_origin = rec_handle.origin();
         let rec_monitors = rec_handle.monitors();
         let parent_scale = ctx.pixels_per_point().max(1.0);
-        let mut default_bar_pos = pos2(24.0, 24.0);
+        let mut default_bar_pos = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map(|ms| pos2(((ms.x - 390.0) * 0.5).max(16.0), 16.0))
+            .unwrap_or(pos2(24.0, 24.0));
         if let Some([rx, ry, rw, rh]) = self.recording_region {
             let px = rec_origin.0 as f32 + rx as f32;
             let py = rec_origin.1 as f32 + ry as f32;
@@ -2099,6 +2158,8 @@ impl RustyShotApp {
                         .with_title("RustyShot REC Border")
                         .with_decorations(false)
                         .with_always_on_top()
+                        .with_taskbar(false)
+                        .with_resizable(false)
                         .with_mouse_passthrough(true)
                         .with_position([pex / mon_scale, pey / mon_scale])
                         .with_inner_size([(pew / mon_scale).max(1.0), (peh / mon_scale).max(1.0)]),
@@ -2149,8 +2210,10 @@ impl RustyShotApp {
                 .with_title("RustyShot REC")
                 .with_decorations(false)
                 .with_always_on_top()
+                .with_taskbar(false)
+                .with_resizable(false)
                 .with_position(default_bar_pos)
-                .with_inner_size([380.0, 42.0]),
+                .with_inner_size([390.0, 44.0]),
             move |rctx, _class| {
                 rctx.request_repaint_after(Duration::from_millis(250));
                 if rctx.input(|i| i.viewport().close_requested()) {
@@ -2265,7 +2328,12 @@ impl RustyShotApp {
                             .color(Color32::from_rgb(56, 189, 248)),
                     );
                     ui.label(
-                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        RichText::new(concat!(
+                            "v",
+                            env!("CARGO_PKG_VERSION_MAJOR"),
+                            ".",
+                            env!("CARGO_PKG_VERSION_MINOR")
+                        ))
                             .size(11.0)
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
@@ -3252,7 +3320,12 @@ impl RustyShotApp {
                                             .color(Color32::from_rgb(226, 232, 240)),
                                     );
                                     ui.label(
-                                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                        RichText::new(concat!(
+                            "v",
+                            env!("CARGO_PKG_VERSION_MAJOR"),
+                            ".",
+                            env!("CARGO_PKG_VERSION_MINOR")
+                        ))
                                             .size(12.0)
                                             .color(Color32::from_rgb(56, 189, 248)),
                                     );
@@ -4459,7 +4532,7 @@ impl RustyShotApp {
 
             // Position toolbar cleanly inside the monitor containing the selection (never split across bezels)
             let full_scr = ctx.screen_rect();
-            let (tb_pos, tb_pivot) = if let Some(raw_img) = self.working_image.as_ref() {
+            let (tb_pos, tb_pivot, tb_max_w) = if let Some(raw_img) = self.working_image.as_ref() {
                 let iw = raw_img.width() as f32;
                 let ih = raw_img.height() as f32;
                 let (org, zx, zy) = if self.win32_overlay_saved.is_some() {
@@ -4509,17 +4582,23 @@ impl RustyShotApp {
                     })
                     .unwrap_or(full_scr);
                 let sel_s = to_s(sel);
-                let tb_y = if sel_s.max.y + 66.0 <= mon_r.max.y {
+                let est_tb_h = 96.0_f32;
+                let tb_y = if sel_s.max.y + est_tb_h + 10.0 <= mon_r.max.y {
                     sel_s.max.y + 10.0
-                } else if sel_s.min.y - 66.0 >= mon_r.min.y {
-                    sel_s.min.y - 58.0
+                } else if sel_s.min.y - est_tb_h - 10.0 >= mon_r.min.y {
+                    sel_s.min.y - est_tb_h - 10.0
                 } else {
-                    mon_r.min.y + 18.0
+                    mon_r.min.y + 14.0
                 }
-                .clamp(mon_r.min.y + 8.0, (mon_r.max.y - 60.0).max(mon_r.min.y + 8.0));
-                (pos2(mon_r.center().x, tb_y), Align2::CENTER_TOP)
+                .clamp(
+                    mon_r.min.y + 8.0,
+                    (mon_r.max.y - est_tb_h - 8.0).max(mon_r.min.y + 8.0),
+                );
+                let max_w = (mon_r.width() - 24.0).clamp(280.0, 760.0);
+                (pos2(mon_r.center().x, tb_y), Align2::CENTER_TOP, max_w)
             } else {
-                (pos2(full_scr.center().x, full_scr.min.y + 18.0), Align2::CENTER_TOP)
+                let max_w = (full_scr.width() - 24.0).clamp(280.0, 760.0);
+                (pos2(full_scr.center().x, full_scr.min.y + 14.0), Align2::CENTER_TOP, max_w)
             };
 
             egui::Area::new(egui::Id::new("overlay_toolbar"))
@@ -4531,11 +4610,13 @@ impl RustyShotApp {
                         .fill(Color32::from_rgb(18, 24, 38))
                         .stroke(Stroke::new(1.5, Color32::from_rgb(56, 189, 248)))
                         .rounding(Rounding::same(10.0))
-                        .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = vec2(7.0, 6.0);
-                            ui.spacing_mut().button_padding = vec2(9.0, 6.0);
-                            ui.horizontal(|ui| {
+                            ui.set_max_width(tb_max_w);
+                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                            ui.spacing_mut().button_padding = vec2(7.0, 5.0);
+                            // Row 1: Annotation tools, color palette & undo/redo
+                            ui.horizontal_wrapped(|ui| {
                                 for tool in [
                                     ToolKind::Select,
                                     ToolKind::Pen,
@@ -4553,7 +4634,7 @@ impl RustyShotApp {
                                     if ui
                                         .selectable_label(
                                             active,
-                                            RichText::new(tool.icon()).size(15.0),
+                                            RichText::new(tool.icon()).size(14.0),
                                         )
                                         .on_hover_text(tool.label())
                                         .clicked()
@@ -4564,36 +4645,39 @@ impl RustyShotApp {
                                 ui.separator();
                                 for col in PALETTE_COLORS {
                                     let is_sel = self.active_color == col;
-                                    let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                                    ui.painter().circle_filled(r.center(), 8.0, col);
+                                    let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                    ui.painter().circle_filled(r.center(), 7.5, col);
                                     if is_sel {
-                                        ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.8, Color32::WHITE));
+                                        ui.painter().circle_stroke(r.center(), 9.0, Stroke::new(1.8, Color32::WHITE));
                                     }
                                     if resp.clicked() {
                                         self.active_color = col;
                                     }
                                 }
                                 ui.separator();
-                                if ui.button(RichText::new("↩").size(15.0)).on_hover_text("Undo (Ctrl+Z)").clicked() {
+                                if ui.button(RichText::new("↩").size(14.0)).on_hover_text("Undo (Ctrl+Z)").clicked() {
                                     self.history.undo();
                                 }
-                                if ui.button(RichText::new("↪").size(15.0)).on_hover_text("Redo (Ctrl+Y)").clicked() {
+                                if ui.button(RichText::new("↪").size(14.0)).on_hover_text("Redo (Ctrl+Y)").clicked() {
                                     self.history.redo();
                                 }
-                                ui.separator();
-                                if ui.button(RichText::new("📋 Copy").size(14.5)).on_hover_text("Copy (Ctrl+C)").clicked() {
+                            });
+                            ui.add_space(2.0);
+                            // Row 2: Capture & productivity actions
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button(RichText::new("📋 Copy").size(13.0)).on_hover_text("Copy (Ctrl+C)").clicked() {
                                     do_copy = true;
                                 }
-                                if ui.button(RichText::new("💾 Save").size(14.5)).on_hover_text("Save (Ctrl+S)").clicked() {
+                                if ui.button(RichText::new("💾 Save").size(13.0)).on_hover_text("Save (Ctrl+S)").clicked() {
                                     do_save = true;
                                 }
-                                if ui.button(RichText::new("☁ Upload").size(14.5)).on_hover_text("Upload (Ctrl+D)").clicked() {
+                                if ui.button(RichText::new("☁ Upload").size(13.0)).on_hover_text("Upload (Ctrl+D)").clicked() {
                                     do_upload = true;
                                 }
-                                if ui.button(RichText::new("🔤 OCR").size(14.5)).on_hover_text("Extract text (OCR) & copy").clicked() {
+                                if ui.button(RichText::new("🔤 OCR").size(13.0)).on_hover_text("Extract text (OCR) & copy").clicked() {
                                     do_ocr = true;
                                 }
-                                if ui.button(RichText::new("📷 QR").size(14.5)).on_hover_text("Scan QR code & copy").clicked() {
+                                if ui.button(RichText::new("📷 QR").size(13.0)).on_hover_text("Scan QR code & copy").clicked() {
                                     do_qr = true;
                                 }
                                 if self.overlay_scroll_mode
@@ -4601,7 +4685,7 @@ impl RustyShotApp {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new("📜 Scroll")
-                                                    .size(14.5)
+                                                    .size(13.0)
                                                     .strong()
                                                     .color(Color32::WHITE),
                                             )
@@ -4612,24 +4696,24 @@ impl RustyShotApp {
                                 {
                                     do_scroll = true;
                                 }
-                                if ui.button(RichText::new("📌 Pin").size(14.5)).clicked() {
+                                if ui.button(RichText::new("📌 Pin").size(13.0)).clicked() {
                                     do_pin = true;
                                 }
                                 let rec_btn = if self.pending_region_record {
                                     egui::Button::new(
-                                        RichText::new("🎬 Start REC").size(14.5).strong().color(Color32::WHITE),
+                                        RichText::new("🎬 Start REC").size(13.0).strong().color(Color32::WHITE),
                                     )
                                     .fill(Color32::from_rgb(220, 38, 38))
                                 } else {
-                                    egui::Button::new(RichText::new("🎬 Rec").size(14.5))
+                                    egui::Button::new(RichText::new("🎬 Rec").size(13.0))
                                 };
                                 if ui.add(rec_btn).on_hover_text("Record this region").clicked() {
                                     do_rec = true;
                                 }
-                                if ui.button(RichText::new("✏ Editor").size(14.5)).clicked() {
+                                if ui.button(RichText::new("✏ Editor").size(13.0)).clicked() {
                                     do_editor = true;
                                 }
-                                if ui.button(RichText::new("❌").size(14.5)).on_hover_text("Cancel (Esc)").clicked() {
+                                if ui.button(RichText::new("❌").size(13.0)).on_hover_text("Cancel (Esc)").clicked() {
                                     do_cancel = true;
                                 }
                             });

@@ -2,6 +2,17 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.47] - 2026-12-25
+### Sửa thanh công cụ Overlay bị tràn màn hình & lỗi taskbar khi quay video
+- **Thanh công cụ Region Overlay (`src/app.rs`):**
+  - Tách thanh công cụ 1 dòng quá dài (bị tràn màn hình khi có thêm `Spotlight`, `Upload`, `OCR`, `QR`, `Scroll`) thành **2 hàng gọn gàng** (hàng 1: công cụ vẽ + bảng màu + Undo/Redo; hàng 2: `Copy`, `Save`, `Upload`, `OCR`, `QR`, `Scroll`, `Pin`, `Rec`, `Editor`, `❌`).
+  - Giới hạn chiều rộng tối đa `mon_r.width() - 24.0` (tối đa `760 px`) và dùng `horizontal_wrapped` cho từng hàng; cập nhật khoảng trống tính toán vị trí `tb_y` theo chiều cao 2 hàng để không che vùng chọn hay rớt khỏi cạnh dưới màn hình.
+- **Sửa lỗi taskbar & thanh nổi khi quay video (`src/app.rs`):**
+  - Gắn `.with_taskbar(false).with_resizable(false)` cho cả **4 cửa sổ viền đỏ** (`RustyShot REC Border`) và **thanh nổi điều khiển quay** (`RustyShot REC`) để không còn nhồi 5 cửa sổ con lên taskbar Windows/Linux gây lẫn và khó tìm nút Stop.
+  - Ẩn hẳn nút taskbar của cửa sổ chính trên Windows lúc đang quay (`win32_set_taskbar_hidden` tạm bật `WS_EX_TOOLWINDOW` và gỡ `WS_EX_APPWINDOW` khi DWM-cloak), tự khôi phục lại ngay khi dừng quay.
+  - Tăng kích thước thanh nổi lên `390×44 px` cho đủ chỗ nút `⏸`, `⏹ Stop`, `✖` và đặt mặc định giữa phía trên màn hình khi quay toàn màn hình (`Record Full`).
+  - Chuẩn hoá hiển thị version trên UI dạng 2 cấp (`v0.47`, bỏ phần `.0`).
+
 ## [0.46] - 2026-12-25
 ### Tối ưu tốc độ thực thi, dung lượng binary & cập nhật README
 - **Tối ưu release profile (`Cargo.toml`):**
