@@ -5,13 +5,16 @@ use crate::capture::{
     rotate_90_ccw, rotate_90_cw, save_image_to_file,
 };
 use crate::editor::{
-    AnnotationHistory, AnnotationItem, PALETTE_COLORS, ToolKind, paint_annotations_egui,
-    render_annotations_to_image,
+    AnnotationHistory, AnnotationItem, ImageEffects, PALETTE_COLORS, ToolKind,
+    apply_image_effects, paint_annotations_egui_with_bounds, render_annotations_to_image,
 };
 use crate::recorder::{RecordingHandle, RecordingResult, start_recording};
 use crate::storage::{
     AppLanguage, CaptureRecord, ImageFormatChoice, RustyShotConfig, StorageManager, UploadProtocol,
     VideoFormatChoice, tr,
+};
+use crate::tools::{
+    ScrollingCaptureHandle, decode_qr_from_image, run_ocr_on_image, start_scrolling_capture,
 };
 use crate::tray::{
     HotkeyController, TrayAction, TrayController, install_event_handlers,
@@ -544,7 +547,10 @@ fn spawn_background_capture(
         let result = capture_all_monitors_composite();
         let windows = if matches!(
             action,
-            TrayAction::CaptureRegion | TrayAction::RecordRegion | TrayAction::ColorPicker
+            TrayAction::CaptureRegion
+                | TrayAction::RecordRegion
+                | TrayAction::ColorPicker
+                | TrayAction::Ruler
         ) {
             list_capturable_windows().unwrap_or_default()
         } else {
@@ -644,6 +650,12 @@ pub struct RustyShotApp {
     show_window_picker: bool,
     window_list: Vec<WindowSummary>,
     overlay_color_picker_only: bool,
+    overlay_ruler_mode: bool,
+    overlay_ocr_mode: bool,
+    overlay_qr_mode: bool,
+    overlay_scroll_mode: bool,
+    ruler_start: Option<Pos2>,
+    ruler_end: Option<Pos2>,
 
     // Pending delayed capture (so main window hides cleanly before grabbing screen)
     pending_capture: Option<(TrayAction, Instant)>,
@@ -690,6 +702,8 @@ pub struct RustyShotApp {
     pending_record_start: Option<(Option<[u32; 4]>, Instant)>,
     save_rx: Option<mpsc::Receiver<(Result<PathBuf, String>, bool)>>,
     upload_rx: Option<mpsc::Receiver<UploadRxPayload>>,
+    ocr_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    active_scroll: Option<ScrollingCaptureHandle>,
     upload_banner: Option<UploadBannerState>,
     ftp_test_status: Option<String>,
     capturing_hotkey: Option<HotkeyTarget>,
@@ -715,10 +729,12 @@ pub struct RustyShotApp {
     restore_after_record: bool,
     was_hidden_before_record: bool,
 
-    // Editor zoom & crop
+    // Editor zoom, crop & effects
     editor_zoom: f32,
     editor_crop_rect: Option<Rect>,
     editor_crop_anchor: Option<Pos2>,
+    editor_effects: ImageEffects,
+    editor_show_effects: bool,
 
     // Thumbnail cache for Dashboard recent captures (async loaded)
     thumb_cache: HashMap<String, TextureHandle>,
@@ -787,9 +803,14 @@ impl RustyShotApp {
                     if matches!(
                         a,
                         TrayAction::CaptureRegion
+                            | TrayAction::CaptureLastRegion
                             | TrayAction::RecordRegion
                             | TrayAction::CaptureFullscreen
                             | TrayAction::ColorPicker
+                            | TrayAction::Ruler
+                            | TrayAction::OcrExtract
+                            | TrayAction::ScanQr
+                            | TrayAction::ScrollingCapture
                     ) {
                         if overlay_bg.load(Ordering::Relaxed) {
                             continue;
@@ -824,9 +845,14 @@ impl RustyShotApp {
                         TrayAction::ShowApp
                             | TrayAction::CaptureWindow
                             | TrayAction::CaptureRegion
+                            | TrayAction::CaptureLastRegion
                             | TrayAction::RecordRegion
                             | TrayAction::CaptureFullscreen
                             | TrayAction::ColorPicker
+                            | TrayAction::Ruler
+                            | TrayAction::OcrExtract
+                            | TrayAction::ScanQr
+                            | TrayAction::ScrollingCapture
                     ) {
                         needs_wake_show = true;
                     }
@@ -864,6 +890,12 @@ impl RustyShotApp {
             show_window_picker: false,
             window_list: Vec::new(),
             overlay_color_picker_only: false,
+            overlay_ruler_mode: false,
+            overlay_ocr_mode: false,
+            overlay_qr_mode: false,
+            overlay_scroll_mode: false,
+            ruler_start: None,
+            ruler_end: None,
             pending_capture: None,
             precaptured,
             capture_in_flight,
@@ -902,6 +934,8 @@ impl RustyShotApp {
             pending_record_start: None,
             save_rx: None,
             upload_rx: None,
+            ocr_rx: None,
+            active_scroll: None,
             upload_banner: None,
             ftp_test_status: None,
             capturing_hotkey: None,
@@ -923,6 +957,8 @@ impl RustyShotApp {
             editor_zoom: 1.0,
             editor_crop_rect: None,
             editor_crop_anchor: None,
+            editor_effects: ImageEffects::default(),
+            editor_show_effects: false,
             thumb_cache: HashMap::new(),
             thumb_loading: HashSet::new(),
             thumb_failed: HashSet::new(),
@@ -968,11 +1004,32 @@ impl RustyShotApp {
     fn trigger_capture(&mut self, ctx: &egui::Context, action: TrayAction) {
         match action {
             TrayAction::CaptureRegion
+            | TrayAction::CaptureLastRegion
             | TrayAction::RecordRegion
             | TrayAction::CaptureFullscreen
-            | TrayAction::ColorPicker => {
+            | TrayAction::ColorPicker
+            | TrayAction::Ruler
+            | TrayAction::OcrExtract
+            | TrayAction::ScanQr
+            | TrayAction::ScrollingCapture => {
                 // Ignore re-trigger while already in RegionOverlay so we never capture our own overlay
                 if self.mode == AppMode::RegionOverlay {
+                    return;
+                }
+                if action == TrayAction::ScrollingCapture && self.active_scroll.is_some() {
+                    self.set_toast(tr(
+                        self.config.language,
+                        "Scrolling capture already in progress",
+                        "Đang chụp cuộn rồi",
+                    ));
+                    return;
+                }
+                if action == TrayAction::CaptureLastRegion && self.config.last_region.is_none() {
+                    self.set_toast(tr(
+                        self.config.language,
+                        "No previous region saved — use Region Capture first",
+                        "Chưa có vùng chụp trước — hãy dùng Chụp vùng trước",
+                    ));
                     return;
                 }
                 if cfg!(target_os = "windows") && self.capture_in_flight.load(Ordering::SeqCst) {
@@ -988,6 +1045,12 @@ impl RustyShotApp {
                 }
                 self.pending_region_record = action == TrayAction::RecordRegion;
                 self.overlay_color_picker_only = action == TrayAction::ColorPicker;
+                self.overlay_ruler_mode = action == TrayAction::Ruler;
+                self.overlay_ocr_mode = action == TrayAction::OcrExtract;
+                self.overlay_qr_mode = action == TrayAction::ScanQr;
+                self.overlay_scroll_mode = action == TrayAction::ScrollingCapture;
+                self.ruler_start = None;
+                self.ruler_end = None;
                 let extra_ms = self.capture_delay_secs * 1000;
                 if cfg!(target_os = "windows") {
                     // Use background capture thread so cloak + capture runs cleanly with zero flash!
@@ -1085,7 +1148,10 @@ impl RustyShotApp {
         let res = capture_all_monitors_composite();
         let windows = if matches!(
             action,
-            TrayAction::CaptureRegion | TrayAction::RecordRegion | TrayAction::ColorPicker
+            TrayAction::CaptureRegion
+                | TrayAction::RecordRegion
+                | TrayAction::ColorPicker
+                | TrayAction::Ruler
         ) {
             list_capturable_windows().unwrap_or_default()
         } else {
@@ -1102,7 +1168,13 @@ impl RustyShotApp {
         windows: Vec<WindowSummary>,
     ) {
         match action {
-            TrayAction::CaptureRegion | TrayAction::RecordRegion | TrayAction::ColorPicker => {
+            TrayAction::CaptureRegion
+            | TrayAction::RecordRegion
+            | TrayAction::ColorPicker
+            | TrayAction::Ruler
+            | TrayAction::OcrExtract
+            | TrayAction::ScanQr
+            | TrayAction::ScrollingCapture => {
                 if action == TrayAction::RecordRegion
                     && (self.active_recording.is_some()
                         || self.pending_record_start.is_some()
@@ -1114,6 +1186,12 @@ impl RustyShotApp {
                 }
                 self.pending_region_record = action == TrayAction::RecordRegion;
                 self.overlay_color_picker_only = action == TrayAction::ColorPicker;
+                self.overlay_ruler_mode = action == TrayAction::Ruler;
+                self.overlay_ocr_mode = action == TrayAction::OcrExtract;
+                self.overlay_qr_mode = action == TrayAction::ScanQr;
+                self.overlay_scroll_mode = action == TrayAction::ScrollingCapture;
+                self.ruler_start = None;
+                self.ruler_end = None;
                 self.window_list = windows;
                 self.last_loupe_pixel = None;
                 match result {
@@ -1168,11 +1246,52 @@ impl RustyShotApp {
                     Err(e) => {
                         self.pending_region_record = false;
                         self.overlay_color_picker_only = false;
+                        self.overlay_ruler_mode = false;
+                        self.overlay_ocr_mode = false;
+                        self.overlay_qr_mode = false;
+                        self.overlay_scroll_mode = false;
+                        self.ruler_start = None;
+                        self.ruler_end = None;
                         self.restore_window_visibility_after_capture(ctx);
                         self.set_toast(format!("Capture failed: {e}"));
                     }
                 }
             }
+            TrayAction::CaptureLastRegion => match result {
+                Ok(cap) => {
+                    let Some([rx, ry, rw, rh]) = self.config.last_region else {
+                        self.restore_window_visibility_after_capture(ctx);
+                        self.set_toast(tr(
+                            self.config.language,
+                            "No previous region saved — use Region Capture first",
+                            "Chưa có vùng chụp trước — hãy dùng Chụp vùng trước",
+                        ));
+                        return;
+                    };
+                    let max_w = cap.image.width();
+                    let max_h = cap.image.height();
+                    let x = rx.min(max_w.saturating_sub(1));
+                    let y = ry.min(max_h.saturating_sub(1));
+                    let w = rw.max(1).min(max_w.saturating_sub(x));
+                    let h = rh.max(1).min(max_h.saturating_sub(y));
+                    let cropped = crop_rgba_image(&cap.image, x, y, w, h);
+                    let open_ed = self.config.after_capture_open_editor;
+                    self.finalize_captured_image(ctx, cropped, "Last Region", open_ed);
+                    if open_ed && cfg!(target_os = "windows") && self.hwnd != 0 {
+                        self.window_hidden_in_tray = false;
+                        win32_show_noactivate(self.hwnd);
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        self.uncloak_countdown = 3;
+                        self.uncloak_focus = true;
+                        ctx.request_repaint();
+                    }
+                }
+                Err(e) => {
+                    self.restore_window_visibility_after_capture(ctx);
+                    self.set_toast(format!("Last region capture failed: {e}"));
+                }
+            },
             TrayAction::CaptureFullscreen => match result {
                 Ok(cap) => {
                     let open_ed = self.config.after_capture_open_editor;
@@ -1439,6 +1558,12 @@ impl RustyShotApp {
         self.in_progress_item = None;
         self.pending_text_pos = None;
         self.pending_region_record = false;
+        self.overlay_ruler_mode = false;
+        self.overlay_ocr_mode = false;
+        self.overlay_qr_mode = false;
+        self.overlay_scroll_mode = false;
+        self.ruler_start = None;
+        self.ruler_end = None;
         self.working_image = None;
         self.working_texture = None;
         self.working_monitors.clear();
@@ -1776,6 +1901,95 @@ impl RustyShotApp {
             let _ = tx.send(res);
             ctx_bg.request_repaint();
         });
+    }
+
+    fn save_last_region(&mut self, sel: Rect) {
+        let w = sel.width().round();
+        let h = sel.height().round();
+        if w >= 4.0 && h >= 4.0 {
+            self.config.last_region = Some([
+                sel.min.x.max(0.0).round() as u32,
+                sel.min.y.max(0.0).round() as u32,
+                w as u32,
+                h as u32,
+            ]);
+            let _ = self.storage.save_config(&self.config);
+        }
+    }
+
+    fn spawn_ocr_on_image(&mut self, ctx: &egui::Context, img: RgbaImage) {
+        if self.ocr_rx.is_some() {
+            self.set_toast(tr(
+                self.config.language,
+                "OCR is already running...",
+                "Đang nhận diện chữ...",
+            ));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.set_toast(tr(
+            self.config.language,
+            "Extracting text (OCR)...",
+            "Đang trích xuất chữ (OCR)...",
+        ));
+        let ctx_bg = ctx.clone();
+        std::thread::spawn(move || {
+            let res = run_ocr_on_image(&img);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn run_qr_on_image(&mut self, img: &RgbaImage) {
+        match decode_qr_from_image(img) {
+            Ok(text) => {
+                let _ = copy_text_to_clipboard(&text);
+                let preview: String = text.chars().take(60).collect();
+                let suffix = if text.chars().count() > 60 { "..." } else { "" };
+                self.set_toast(format!("QR copied: {preview}{suffix}"));
+            }
+            Err(e) => {
+                self.set_toast(e);
+            }
+        }
+    }
+
+    fn start_scroll_from_selection(&mut self, ctx: &egui::Context, sel: Rect) {
+        if sel.width() < 48.0 || sel.height() < 64.0 {
+            self.set_toast(tr(
+                self.config.language,
+                "Scroll region must be at least 48 × 64 px",
+                "Vùng chụp cuộn cần tối thiểu 48 × 64 px",
+            ));
+            return;
+        }
+        if self.active_scroll.is_some() {
+            self.set_toast(tr(
+                self.config.language,
+                "Scrolling capture already in progress",
+                "Đang chụp cuộn rồi",
+            ));
+            return;
+        }
+        let rx = sel.min.x.max(0.0).round() as u32;
+        let ry = sel.min.y.max(0.0).round() as u32;
+        let rw = sel.width().max(48.0).round() as u32;
+        let rh = sel.height().max(64.0).round() as u32;
+        let cx = self.working_origin.0.saturating_add((rx + rw / 2) as i32);
+        let cy = self.working_origin.1.saturating_add((ry + rh / 2) as i32);
+        self.save_last_region(sel);
+        self.exit_overlay_to_dashboard(ctx);
+        // Hide/minimize dashboard while scrolling so the target window receives wheel events cleanly
+        if self.config.hide_window_on_capture {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        self.active_scroll = Some(start_scrolling_capture([rx, ry, rw, rh], [cx, cy], ctx.clone()));
+        self.set_toast(tr(
+            self.config.language,
+            "Scrolling capture started...",
+            "Bắt đầu chụp cuộn...",
+        ));
     }
 
     fn build_selected_region_image(&self) -> Option<RgbaImage> {
@@ -2346,13 +2560,48 @@ impl RustyShotApp {
                     self.stop_screen_recording(ctx, false);
                 }
             }
+            if let Some(ref sc) = self.active_scroll {
+                let mut stop_scroll = false;
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(15, 45, 58))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(20, 184, 166)))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "📜 {} ({} frames · {} px)",
+                                    tr(lang, "Scrolling capture running...", "Đang chụp cuộn..."),
+                                    sc.frames(),
+                                    sc.height()
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(165, 243, 252)),
+                            );
+                            if ui.button(tr(lang, "⏹ Stop", "⏹ Dừng")).clicked() {
+                                stop_scroll = true;
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+                if stop_scroll {
+                    sc.request_stop();
+                }
+            }
 
             match self.active_tab {
                 DashboardTab::Capture => {
                     egui::ScrollArea::vertical().id_salt("tab_capture_scroll").show(ui, |ui| {
                     let avail_w = ui.available_width();
-                    let cols1 = if avail_w >= 460.0 { 3.0 } else if avail_w >= 300.0 { 2.0 } else { 1.0 };
-                    let card_w = ((avail_w - 10.0 * (cols1 - 1.0)) / cols1).max(130.0);
+                    let cols1 = if avail_w >= 540.0 {
+                        4.0
+                    } else if avail_w >= 340.0 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    let card_w = ((avail_w - 10.0 * (cols1 - 1.0)) / cols1).max(125.0);
                     // Row 1: Screenshot actions
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
@@ -2366,6 +2615,22 @@ impl RustyShotApp {
                         .clicked()
                         {
                             self.trigger_capture(ctx, TrayAction::CaptureRegion);
+                        }
+                        let last_sub = if let Some([_, _, w, h]) = self.config.last_region {
+                            format!("{w} × {h} px")
+                        } else {
+                            tr(lang, "No saved region", "Chưa có vùng cũ").to_string()
+                        };
+                        if capture_card_btn(
+                            ui,
+                            tr(lang, "🔁 Last Region", "🔁 Vùng gần nhất"),
+                            &last_sub,
+                            Color32::from_rgb(6, 182, 212),
+                            card_w,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_capture(ctx, TrayAction::CaptureLastRegion);
                         }
                         if capture_card_btn(
                             ui,
@@ -2391,10 +2656,18 @@ impl RustyShotApp {
                         }
                     });
                     ui.add_space(8.0);
-                    // Row 2: Record Full, Record Region, Color Picker, Paste/Open
+                    // Row 2: Record Full, Record Region, Color Picker, Ruler, Paste/Open
                     let avail_w2 = ui.available_width();
-                    let cols2 = if avail_w2 >= 540.0 { 4.0 } else if avail_w2 >= 270.0 { 2.0 } else { 1.0 };
-                    let card_w4 = ((avail_w2 - 10.0 * (cols2 - 1.0)) / cols2).max(125.0);
+                    let cols2 = if avail_w2 >= 660.0 {
+                        5.0
+                    } else if avail_w2 >= 400.0 {
+                        3.0
+                    } else if avail_w2 >= 270.0 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    let card_w4 = ((avail_w2 - 10.0 * (cols2 - 1.0)) / cols2).max(120.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
                         let rec_sub = format!(
@@ -2438,6 +2711,17 @@ impl RustyShotApp {
                         }
                         if capture_card_btn(
                             ui,
+                            tr(lang, "📏 Ruler", "📏 Thước đo"),
+                            tr(lang, "Measure px / angle", "Đo khoảng cách px"),
+                            Color32::from_rgb(20, 184, 166),
+                            card_w4,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_capture(ctx, TrayAction::Ruler);
+                        }
+                        if capture_card_btn(
+                            ui,
                             tr(lang, "🖼 Open / Paste", "🖼 Mở / Dán ảnh"),
                             tr(lang, "File or Ctrl+V", "Chọn file hoặc Ctrl+V"),
                             Color32::from_rgb(34, 197, 94),
@@ -2451,6 +2735,63 @@ impl RustyShotApp {
                             match image::open(&path) {
                                 Ok(dyn_img) => self.open_in_editor(ctx, dyn_img.to_rgba8()),
                                 Err(e) => self.set_toast(format!("Failed to open image: {e}")),
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    // Row 3: OCR, Scan QR, Scrolling Capture
+                    let avail_w3 = ui.available_width();
+                    let cols3 = if avail_w3 >= 420.0 {
+                        3.0
+                    } else if avail_w3 >= 270.0 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    let card_w3 = ((avail_w3 - 10.0 * (cols3 - 1.0)) / cols3).max(125.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                        if capture_card_btn(
+                            ui,
+                            tr(lang, "🔤 OCR Text", "🔤 Trích chữ OCR"),
+                            tr(lang, "Extract & copy text", "Chọn vùng copy chữ"),
+                            Color32::from_rgb(99, 102, 241),
+                            card_w3,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_capture(ctx, TrayAction::OcrExtract);
+                        }
+                        if capture_card_btn(
+                            ui,
+                            tr(lang, "📷 Scan QR", "📷 Quét mã QR"),
+                            tr(lang, "Decode QR to clipboard", "Giải mã QR & copy"),
+                            Color32::from_rgb(16, 185, 129),
+                            card_w3,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_capture(ctx, TrayAction::ScanQr);
+                        }
+                        let scroll_sub = if let Some(ref sc) = self.active_scroll {
+                            format!("{} frames · {} px", sc.frames(), sc.height())
+                        } else {
+                            tr(lang, "Auto-scroll & stitch", "Tự cuộn & ghép dọc").to_string()
+                        };
+                        if capture_card_btn(
+                            ui,
+                            tr(lang, "📜 Scroll Capture", "📜 Chụp cuộn"),
+                            &scroll_sub,
+                            Color32::from_rgb(14, 116, 144),
+                            card_w3,
+                        )
+                        .clicked()
+                        {
+                            if let Some(ref sc) = self.active_scroll {
+                                sc.request_stop();
+                            } else {
+                                self.trigger_capture(ctx, TrayAction::ScrollingCapture);
                             }
                         }
                     });
@@ -3293,9 +3634,14 @@ impl RustyShotApp {
     }
 
     fn render_region_overlay(&mut self, ctx: &egui::Context) {
+        let mut quick_copy_sel: Option<Rect> = None;
+        let mut ruler_copy_text: Option<String> = None;
         if self.pending_text_pos.is_none() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if self.selection_rect.is_some() {
+                if self.overlay_ruler_mode && self.ruler_start.is_some() {
+                    self.ruler_start = None;
+                    self.ruler_end = None;
+                } else if self.selection_rect.is_some() {
                     self.selection_rect = None;
                     self.drag_action = DragAction::None;
                 } else {
@@ -3304,6 +3650,43 @@ impl RustyShotApp {
                 }
             }
             if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                if self.overlay_ruler_mode {
+                    if let (Some(a), Some(b)) = (self.ruler_start, self.ruler_end) {
+                        let dx = (b.x - a.x).abs();
+                        let dy = (b.y - a.y).abs();
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let angle = (b.y - a.y).atan2(b.x - a.x).to_degrees();
+                        let text = format!("L: {dist:.1} px | ΔX: {dx:.0} px | ΔY: {dy:.0} px | ∠ {angle:.1}°");
+                        let _ = copy_text_to_clipboard(&text);
+                        self.exit_overlay_to_dashboard(ctx);
+                        self.set_toast(format!("Copied measurement: {text}"));
+                    }
+                    return;
+                }
+                if self.overlay_scroll_mode
+                    && let Some(sel) = self.selection_rect
+                {
+                    self.start_scroll_from_selection(ctx, sel);
+                    return;
+                }
+                if self.overlay_ocr_mode
+                    && let Some(sel) = self.selection_rect
+                    && let Some(img) = self.build_selected_region_image()
+                {
+                    self.save_last_region(sel);
+                    self.exit_overlay_to_dashboard(ctx);
+                    self.spawn_ocr_on_image(ctx, img);
+                    return;
+                }
+                if self.overlay_qr_mode
+                    && let Some(sel) = self.selection_rect
+                    && let Some(img) = self.build_selected_region_image()
+                {
+                    self.save_last_region(sel);
+                    self.exit_overlay_to_dashboard(ctx);
+                    self.run_qr_on_image(&img);
+                    return;
+                }
                 if self.pending_region_record
                     && let Some(sel) = self.selection_rect
                 {
@@ -3311,6 +3694,7 @@ impl RustyShotApp {
                         self.set_toast("Recording region must be at least 16 × 16 px");
                         return;
                     }
+                    self.save_last_region(sel);
                     let r = [
                         sel.min.x.max(0.0) as u32,
                         sel.min.y.max(0.0) as u32,
@@ -3321,7 +3705,10 @@ impl RustyShotApp {
                     self.schedule_screen_recording(ctx, Some(r));
                     return;
                 }
-                if let Some(img) = self.build_selected_region_image() {
+                if let Some(sel) = self.selection_rect
+                    && let Some(img) = self.build_selected_region_image()
+                {
+                    self.save_last_region(sel);
                     self.finalize_captured_image(ctx, img, "Region", false);
                 }
                 return;
@@ -3463,6 +3850,15 @@ impl RustyShotApp {
                     None
                 };
 
+                // Lightshot-style Ctrl+A to select full capture immediately
+                if self.pending_text_pos.is_none()
+                    && !self.overlay_color_picker_only
+                    && !self.overlay_ruler_mode
+                    && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::A))
+                {
+                    self.selection_rect = Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(img_w, img_h)));
+                }
+
                 // Color Picker Mode: click any pixel to copy HEX and return
                 if self.overlay_color_picker_only
                     && resp.clicked()
@@ -3482,6 +3878,41 @@ impl RustyShotApp {
                         self.exit_overlay_to_dashboard(ctx);
                         self.set_toast(format!("Picked {hex} (rgb({}, {}, {})) — copied!", rgb[0], rgb[1], rgb[2]));
                         return;
+                }
+
+                // Screen Ruler Mode: drag or click two points to measure px / ΔX / ΔY / angle
+                if self.overlay_ruler_mode {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let ip = to_img_px(pos);
+                        if resp.drag_started() {
+                            self.ruler_start = Some(ip);
+                            self.ruler_end = Some(ip);
+                        } else if resp.dragged() {
+                            self.ruler_end = Some(ip);
+                        }
+                    }
+                    if resp.clicked()
+                        && let Some(hover) = ctx.input(|i| i.pointer.hover_pos())
+                    {
+                        let ip = to_img_px(hover);
+                        if self.ruler_start.is_none() || self.ruler_end.is_some() {
+                            self.ruler_start = Some(ip);
+                            self.ruler_end = None;
+                        } else {
+                            self.ruler_end = Some(ip);
+                        }
+                    }
+                    if self.pending_text_pos.is_none()
+                        && ctx.input(|i| i.key_pressed(Key::C))
+                        && let (Some(a), Some(b)) = (self.ruler_start, self.ruler_end)
+                    {
+                        let dx = (b.x - a.x).abs();
+                        let dy = (b.y - a.y).abs();
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let angle = (b.y - a.y).atan2(b.x - a.x).to_degrees();
+                        let text = format!("L: {dist:.1} px | ΔX: {dx:.0} px | ΔY: {dy:.0} px | ∠ {angle:.1}°");
+                        ruler_copy_text = Some(text);
+                    }
                 }
 
                 // Arrow keys nudge selection by 1px (Shift+Arrow by 10px), clamped inside image
@@ -3515,7 +3946,10 @@ impl RustyShotApp {
 
                 // Handle pointer interaction on overlay
                 let shift_held = ctx.input(|i| i.modifiers.shift);
-                if !self.overlay_color_picker_only && let Some(pos) = resp.interact_pointer_pos() {
+                if !self.overlay_color_picker_only
+                    && !self.overlay_ruler_mode
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
                     let img_pt = to_img(pos);
                     let img_px = to_img_px(pos);
                     if resp.drag_started() {
@@ -3640,6 +4074,7 @@ impl RustyShotApp {
                 }
 
                 if resp.drag_stopped() {
+                    let was_creating = self.drag_action == DragAction::CreatingSelection;
                     if let Some(item) = self.in_progress_item.take() {
                         self.history.push(item);
                     }
@@ -3653,6 +4088,18 @@ impl RustyShotApp {
                         }
                     }
                     self.drag_action = DragAction::None;
+
+                    // Lightshot-style: holding Ctrl while releasing a new selection copies instantly
+                    let ctrl_held = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                    if was_creating
+                        && ctrl_held
+                        && !self.pending_region_record
+                        && !self.overlay_color_picker_only
+                        && !self.overlay_ruler_mode
+                        && let Some(sel) = self.selection_rect
+                    {
+                        quick_copy_sel = Some(sel);
+                    }
                 }
 
                 // Update cursor icon smoothly (Crosshair when selecting, Grab/Move inside box, Resize arrows on handles)
@@ -3690,9 +4137,25 @@ impl RustyShotApp {
 
                     // Paint annotations clipped to selection
                     let clipped = painter.with_clip_rect(s);
-                    paint_annotations_egui(&clipped, &self.history.items, origin, zoom);
+                    let img_bounds = self
+                        .working_image
+                        .as_ref()
+                        .map(|im| [im.width() as f32, im.height() as f32]);
+                    paint_annotations_egui_with_bounds(
+                        &clipped,
+                        &self.history.items,
+                        origin,
+                        zoom,
+                        img_bounds,
+                    );
                     if let Some(ref item) = self.in_progress_item {
-                        paint_annotations_egui(&clipped, std::slice::from_ref(item), origin, zoom);
+                        paint_annotations_egui_with_bounds(
+                            &clipped,
+                            std::slice::from_ref(item),
+                            origin,
+                            zoom,
+                            img_bounds,
+                        );
                     }
 
                     // Selection border + 8 resize handles + dimensions badge
@@ -3753,6 +4216,55 @@ impl RustyShotApp {
                         FontId::proportional(14.0 * hs),
                         Color32::WHITE,
                     );
+                } else if self.overlay_ruler_mode {
+                    let hover_img = ctx.input(|i| i.pointer.hover_pos()).map(&to_img);
+                    let active_mon = monitor_scr_rect(hover_img);
+                    let hs = hud_scale_for_img_pt(hover_img);
+                    painter.rect_filled(screen_rect, 0.0, Color32::from_rgba_unmultiplied(10, 14, 24, 90));
+                    painter.text(
+                        pos2(active_mon.center().x, active_mon.min.y + 36.0 * hs),
+                        Align2::CENTER_CENTER,
+                        tr(
+                            self.config.language,
+                            "📏 Ruler: Drag or click 2 points to measure  ·  C / Enter: Copy  ·  Esc: Cancel",
+                            "📏 Thước đo: Kéo hoặc bấm 2 điểm để đo  ·  C / Enter: Sao chép  ·  Esc: Hủy",
+                        ),
+                        FontId::proportional(13.5 * hs),
+                        Color32::from_rgb(165, 243, 252),
+                    );
+                    if let Some(a_img) = self.ruler_start {
+                        let b_img = self
+                            .ruler_end
+                            .or_else(|| ctx.input(|i| i.pointer.hover_pos()).map(&to_img_px));
+                        let a_scr = pos2(origin.x + a_img.x * zoom_x, origin.y + a_img.y * zoom_y);
+                        painter.circle_filled(a_scr, 4.5 * hs, Color32::from_rgb(20, 184, 166));
+                        painter.circle_stroke(a_scr, 4.5 * hs, Stroke::new(1.5, Color32::WHITE));
+                        if let Some(b_img) = b_img {
+                            let b_scr = pos2(origin.x + b_img.x * zoom_x, origin.y + b_img.y * zoom_y);
+                            let corner = pos2(b_scr.x, a_scr.y);
+                            let leg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 170));
+                            painter.line_segment([a_scr, corner], leg_stroke);
+                            painter.line_segment([corner, b_scr], leg_stroke);
+                            painter.line_segment([a_scr, b_scr], Stroke::new(2.2, Color32::from_rgb(20, 184, 166)));
+                            painter.circle_filled(b_scr, 4.5 * hs, Color32::from_rgb(56, 189, 248));
+                            painter.circle_stroke(b_scr, 4.5 * hs, Stroke::new(1.5, Color32::WHITE));
+
+                            let dx = (b_img.x - a_img.x).abs();
+                            let dy = (b_img.y - a_img.y).abs();
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            let angle = (b_img.y - a_img.y).atan2(b_img.x - a_img.x).to_degrees();
+                            let label = format!("L: {dist:.1} px  ·  ΔX: {dx:.0}  ΔY: {dy:.0}  ·  ∠ {angle:.1}°");
+                            let mid = pos2((a_scr.x + b_scr.x) * 0.5, (a_scr.y + b_scr.y) * 0.5 - 24.0 * hs);
+                            let badge_w = 290.0 * hs;
+                            let badge_h = 26.0 * hs;
+                            let bx = mid.x.clamp(active_mon.min.x + badge_w * 0.5 + 8.0, (active_mon.max.x - badge_w * 0.5 - 8.0).max(active_mon.min.x + badge_w * 0.5 + 8.0));
+                            let by = mid.y.clamp(active_mon.min.y + 62.0 * hs, (active_mon.max.y - badge_h - 8.0).max(active_mon.min.y + 62.0 * hs));
+                            let brect = Rect::from_center_size(pos2(bx, by), vec2(badge_w, badge_h));
+                            painter.rect_filled(brect, Rounding::same(6.0), Color32::from_rgba_unmultiplied(15, 23, 42, 235));
+                            painter.rect_stroke(brect, Rounding::same(6.0), Stroke::new(1.0, Color32::from_rgb(20, 184, 166)));
+                            painter.text(brect.center(), Align2::CENTER_CENTER, label, FontId::monospace(11.5 * hs), Color32::WHITE);
+                        }
+                    }
                 } else {
                     let hover_img = ctx.input(|i| i.pointer.hover_pos()).map(&to_img);
                     let active_mon = monitor_scr_rect(hover_img);
@@ -3764,8 +4276,26 @@ impl RustyShotApp {
                             "🎬 Record Region: Drag to select area (or click window)  ·  Enter: Start REC  ·  Esc: Cancel",
                             "🎬 Quay theo vùng: Kéo chọn vùng (hoặc bấm vào cửa sổ)  ·  Enter: Bắt đầu quay  ·  Esc: Hủy",
                         )
+                    } else if self.overlay_ocr_mode {
+                        tr(
+                            self.config.language,
+                            "🔤 OCR: Drag to select text area  ·  Enter: Extract & Copy  ·  Esc: Cancel",
+                            "🔤 OCR: Kéo chọn vùng có chữ  ·  Enter: Trích xuất & Copy  ·  Esc: Hủy",
+                        )
+                    } else if self.overlay_qr_mode {
+                        tr(
+                            self.config.language,
+                            "📷 Scan QR: Drag around QR code  ·  Enter: Decode & Copy  ·  Esc: Cancel",
+                            "📷 Quét QR: Kéo chọn quanh mã QR  ·  Enter: Giải mã & Copy  ·  Esc: Hủy",
+                        )
+                    } else if self.overlay_scroll_mode {
+                        tr(
+                            self.config.language,
+                            "📜 Scroll Capture: Drag around scrollable pane  ·  Enter: Start Scroll  ·  Esc: Cancel",
+                            "📜 Chụp cuộn: Kéo chọn vùng có thanh cuộn  ·  Enter: Bắt đầu cuộn  ·  Esc: Hủy",
+                        )
                     } else {
-                        "Drag to select (Shift: 1:1 square)  ·  Click window to snap  ·  Arrows: 1px nudge  ·  Esc: Cancel"
+                        "Drag to select (Shift: 1:1, Ctrl+release: Copy)  ·  Ctrl+A: Full  ·  Click window  ·  Arrows: 1px  ·  Esc: Cancel"
                     };
                     painter.text(
                         pos2(active_mon.center().x, active_mon.min.y + 36.0 * hs),
@@ -3780,8 +4310,8 @@ impl RustyShotApp {
                     );
                 }
 
-                // Fullscreen Crosshair Guides when selecting or picking color
-                if (self.selection_rect.is_none() || self.overlay_color_picker_only)
+                // Fullscreen Crosshair Guides when selecting, picking color, or measuring
+                if (self.selection_rect.is_none() || self.overlay_color_picker_only || self.overlay_ruler_mode)
                     && let Some(hover) = ctx.input(|i| i.pointer.hover_pos())
                 {
                     let guide_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 120));
@@ -3802,7 +4332,7 @@ impl RustyShotApp {
                     let py = (ip.y as i32).clamp(0, raw_img.height().saturating_sub(1) as i32);
                     let rgb = raw_img.get_pixel(px as u32, py as u32).0;
                     let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-                    if ctx.input(|i| i.key_pressed(Key::C)) {
+                    if !self.overlay_ruler_mode && ctx.input(|i| i.key_pressed(Key::C)) {
                         let _ = copy_text_to_clipboard(&hex);
                     }
 
@@ -3897,17 +4427,51 @@ impl RustyShotApp {
             });
 
         // Floating Toolbar when selection exists
+        if let Some(text) = ruler_copy_text {
+            let _ = copy_text_to_clipboard(&text);
+            self.set_toast(format!("Copied: {text}"));
+        }
+        if let Some(sel) = quick_copy_sel
+            && let Some(img) = self.build_selected_region_image()
+        {
+            self.save_last_region(sel);
+            let prev_save = self.config.auto_save_file;
+            let prev_copy = self.config.auto_copy_clipboard;
+            self.config.auto_save_file = false;
+            self.config.auto_copy_clipboard = true;
+            self.finalize_captured_image(ctx, img, "Region", false);
+            self.config.auto_save_file = prev_save;
+            self.config.auto_copy_clipboard = prev_copy;
+            return;
+        }
         if let Some(sel) = self.selection_rect
             && sel.width() > 8.0
             && sel.height() > 8.0
             && self.drag_action != DragAction::CreatingSelection
+            && !self.overlay_color_picker_only
+            && !self.overlay_ruler_mode
         {
             let mut do_copy = false;
             let mut do_save = false;
+            let mut do_upload = false;
             let mut do_pin = false;
             let mut do_rec = false;
+            let mut do_ocr = false;
+            let mut do_qr = false;
+            let mut do_scroll = false;
             let mut do_editor = false;
             let mut do_cancel = false;
+
+            // Lightshot-style quick shortcuts when a region is selected
+            if self.pending_text_pos.is_none() {
+                if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::C)) {
+                    do_copy = true;
+                } else if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::S)) {
+                    do_save = true;
+                } else if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::D)) {
+                    do_upload = true;
+                }
+            }
 
             // Position toolbar cleanly inside the monitor containing the selection (never split across bezels)
             let full_scr = ctx.screen_rect();
@@ -3999,6 +4563,7 @@ impl RustyShotApp {
                                     ToolKind::Text,
                                     ToolKind::Pixelate,
                                     ToolKind::Blur,
+                                    ToolKind::Spotlight,
                                 ] {
                                     let active = self.active_tool == tool;
                                     if ui
@@ -4032,11 +4597,36 @@ impl RustyShotApp {
                                     self.history.redo();
                                 }
                                 ui.separator();
-                                if ui.button(RichText::new("📋 Copy").size(14.5)).clicked() {
+                                if ui.button(RichText::new("📋 Copy").size(14.5)).on_hover_text("Copy (Ctrl+C)").clicked() {
                                     do_copy = true;
                                 }
-                                if ui.button(RichText::new("💾 Save").size(14.5)).clicked() {
+                                if ui.button(RichText::new("💾 Save").size(14.5)).on_hover_text("Save (Ctrl+S)").clicked() {
                                     do_save = true;
+                                }
+                                if ui.button(RichText::new("☁ Upload").size(14.5)).on_hover_text("Upload (Ctrl+D)").clicked() {
+                                    do_upload = true;
+                                }
+                                if ui.button(RichText::new("🔤 OCR").size(14.5)).on_hover_text("Extract text (OCR) & copy").clicked() {
+                                    do_ocr = true;
+                                }
+                                if ui.button(RichText::new("📷 QR").size(14.5)).on_hover_text("Scan QR code & copy").clicked() {
+                                    do_qr = true;
+                                }
+                                if self.overlay_scroll_mode
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("📜 Scroll")
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(13, 148, 136)),
+                                        )
+                                        .on_hover_text("Start scrolling capture (Enter)")
+                                        .clicked()
+                                {
+                                    do_scroll = true;
                                 }
                                 if ui.button(RichText::new("📌 Pin").size(14.5)).clicked() {
                                     do_pin = true;
@@ -4068,6 +4658,7 @@ impl RustyShotApp {
                 if sel.width() < 16.0 || sel.height() < 16.0 {
                     self.set_toast("Recording region must be at least 16 × 16 px");
                 } else {
+                    self.save_last_region(sel);
                     let r = [
                         sel.min.x.max(0.0) as u32,
                         sel.min.y.max(0.0) as u32,
@@ -4077,17 +4668,34 @@ impl RustyShotApp {
                     self.pending_region_record = false;
                     self.schedule_screen_recording(ctx, Some(r));
                 }
+            } else if do_scroll {
+                self.start_scroll_from_selection(ctx, sel);
+            } else if do_ocr {
+                if let Some(img) = self.build_selected_region_image() {
+                    self.save_last_region(sel);
+                    self.exit_overlay_to_dashboard(ctx);
+                    self.spawn_ocr_on_image(ctx, img);
+                }
+            } else if do_qr {
+                if let Some(img) = self.build_selected_region_image() {
+                    self.save_last_region(sel);
+                    self.exit_overlay_to_dashboard(ctx);
+                    self.run_qr_on_image(&img);
+                }
             } else if do_pin {
                 if let Some(img) = self.build_selected_region_image() {
+                    self.save_last_region(sel);
                     self.pin_image(img);
                     self.exit_overlay_to_dashboard(ctx);
                 }
             } else if do_editor {
                 if let Some(img) = self.build_selected_region_image() {
+                    self.save_last_region(sel);
                     self.open_in_editor(ctx, img);
                 }
             } else if do_copy {
                 if let Some(img) = self.build_selected_region_image() {
+                    self.save_last_region(sel);
                     let prev_save = self.config.auto_save_file;
                     let prev_copy = self.config.auto_copy_clipboard;
                     self.config.auto_save_file = false;
@@ -4096,13 +4704,22 @@ impl RustyShotApp {
                     self.config.auto_save_file = prev_save;
                     self.config.auto_copy_clipboard = prev_copy;
                 }
+            } else if do_upload {
+                if self.upload_rx.is_some() {
+                    self.set_toast("Upload already in progress");
+                } else if self.config.ftp.host.trim().is_empty() {
+                    let err = "FTP host is not configured in Settings".to_string();
+                    self.upload_banner = Some(UploadBannerState::Error(err.clone()));
+                    self.set_toast(err);
+                } else if let Some(img) = self.build_selected_region_image() {
+                    self.save_last_region(sel);
+                    self.finalize_captured_image_with_opts(ctx, img, "Region", false, true, true);
+                }
             } else if do_save
                 && let Some(img) = self.build_selected_region_image()
             {
-                let prev_save = self.config.auto_save_file;
-                self.config.auto_save_file = true;
-                self.finalize_captured_image(ctx, img, "Region", false);
-                self.config.auto_save_file = prev_save;
+                self.save_last_region(sel);
+                self.finalize_captured_image_with_opts(ctx, img, "Region", false, true, false);
             }
         }
 
@@ -4159,6 +4776,8 @@ impl RustyShotApp {
         let mut do_save = false;
         let mut do_save_as = false;
         let mut do_upload = false;
+        let mut do_ocr = false;
+        let mut do_qr = false;
         let mut do_pin = false;
         let mut do_rotate_cw = false;
         let mut do_rotate_ccw = false;
@@ -4247,6 +4866,7 @@ impl RustyShotApp {
                         ToolKind::Text,
                         ToolKind::Pixelate,
                         ToolKind::Blur,
+                        ToolKind::Spotlight,
                     ] {
                         let active = self.active_tool == tool;
                         if ui
@@ -4300,6 +4920,12 @@ impl RustyShotApp {
                     }
                     if ui.button(RichText::new("☁ Upload").size(13.5)).clicked() {
                         do_upload = true;
+                    }
+                    if ui.button(RichText::new("🔤 OCR").size(13.5)).on_hover_text("Extract text (OCR) & copy").clicked() {
+                        do_ocr = true;
+                    }
+                    if ui.button(RichText::new("📷 QR").size(13.5)).on_hover_text("Scan QR code & copy").clicked() {
+                        do_qr = true;
                     }
                 });
             });
@@ -4359,8 +4985,86 @@ impl RustyShotApp {
                     if ui.button(RichText::new("Fit").size(12.5)).clicked() {
                         do_fit_zoom = true;
                     }
+                    ui.separator();
+                    let fx_active = self.editor_effects.is_active();
+                    let fx_label = if fx_active {
+                        RichText::new("✨ Effects ●").size(12.5).color(Color32::from_rgb(56, 189, 248))
+                    } else {
+                        RichText::new("✨ Effects").size(12.5)
+                    };
+                    if ui
+                        .selectable_label(self.editor_show_effects, fx_label)
+                        .on_hover_text("Padding, rounded corners, drop shadow & border")
+                        .clicked()
+                    {
+                        self.editor_show_effects = !self.editor_show_effects;
+                    }
                 });
             });
+
+        if self.editor_show_effects {
+            egui::TopBottomPanel::top("editor_effects_bar")
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .inner_margin(egui::Margin::symmetric(10.0, 5.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let lang = self.config.language;
+                        ui.label(
+                            RichText::new(tr(lang, "Effects:", "Hiệu ứng:"))
+                                .size(12.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        if ui.button(RichText::new(tr(lang, "Reset", "Đặt lại")).size(12.0)).clicked() {
+                            self.editor_effects = ImageEffects::default();
+                        }
+                        if ui.button(RichText::new(tr(lang, "Clean Card", "Thẻ tối")).size(12.0)).clicked() {
+                            self.editor_effects = ImageEffects::clean_card();
+                        }
+                        if ui.button(RichText::new(tr(lang, "Light Frame", "Khung sáng")).size(12.0)).clicked() {
+                            self.editor_effects = ImageEffects::light_frame();
+                        }
+                        ui.separator();
+                        let mut pad_f = self.editor_effects.padding as f32;
+                        ui.label(RichText::new(format!("Pad {}px", self.editor_effects.padding)).size(11.5));
+                        if ui.add(egui::Slider::new(&mut pad_f, 0.0..=80.0).show_value(false)).changed() {
+                            self.editor_effects.padding = pad_f.round() as u32;
+                        }
+                        ui.label(RichText::new(format!("Radius {:.0}", self.editor_effects.corner_radius)).size(11.5));
+                        ui.add(egui::Slider::new(&mut self.editor_effects.corner_radius, 0.0..=40.0).show_value(false));
+                        ui.label(RichText::new(format!("Border {:.1}", self.editor_effects.border_width)).size(11.5));
+                        ui.add(egui::Slider::new(&mut self.editor_effects.border_width, 0.0..=12.0).show_value(false));
+                        ui.checkbox(&mut self.editor_effects.shadow_enabled, tr(lang, "Shadow", "Đổ bóng"));
+                        ui.separator();
+                        ui.label(RichText::new(tr(lang, "BG:", "Nền:")).size(11.5));
+                        let bg_presets: [([u8; 4], &str); 5] = [
+                            ([30, 41, 59, 255], "Dark Slate"),
+                            ([241, 245, 249, 255], "Light"),
+                            ([30, 58, 138, 255], "Deep Blue"),
+                            ([19, 78, 74, 255], "Deep Teal"),
+                            ([0, 0, 0, 0], "Transparent"),
+                        ];
+                        for (rgba, tip) in bg_presets {
+                            let is_sel = self.editor_effects.bg_color == rgba;
+                            let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                            if rgba[3] == 0 {
+                                ui.painter().rect_filled(r, Rounding::same(3.0), Color32::from_rgb(71, 85, 105));
+                                ui.painter().line_segment([r.left_bottom(), r.right_top()], Stroke::new(1.5, Color32::from_rgb(239, 68, 68)));
+                            } else {
+                                ui.painter().rect_filled(r, Rounding::same(3.0), Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]));
+                            }
+                            if is_sel {
+                                ui.painter().rect_stroke(r.expand(1.5), Rounding::same(4.0), Stroke::new(1.5, Color32::from_rgb(56, 189, 248)));
+                            }
+                            if resp.on_hover_text(tip).clicked() {
+                                self.editor_effects.bg_color = rgba;
+                            }
+                        }
+                    });
+                });
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
@@ -4376,11 +5080,49 @@ impl RustyShotApp {
             }
 
             egui::ScrollArea::both().show(ui, |ui| {
+                let fx = self.editor_effects;
+                let fx_pad_px = if fx.is_active() {
+                    fx.padding.max(if fx.shadow_enabled { 20 } else { 0 }).min(120) as f32 * self.editor_zoom
+                } else {
+                    0.0
+                };
                 let img_w = raw_img.width() as f32 * self.editor_zoom;
                 let img_h = raw_img.height() as f32 * self.editor_zoom;
-                let (canvas_rect, resp) =
-                    ui.allocate_exact_size(vec2(img_w, img_h), Sense::click_and_drag());
+                let (outer_rect, resp) = ui.allocate_exact_size(
+                    vec2(img_w + fx_pad_px * 2.0, img_h + fx_pad_px * 2.0),
+                    Sense::click_and_drag(),
+                );
+                let canvas_rect = Rect::from_min_size(
+                    outer_rect.min + vec2(fx_pad_px, fx_pad_px),
+                    vec2(img_w, img_h),
+                );
                 let origin = canvas_rect.min;
+
+                // Live preview backdrop + drop shadow when Image Effects are active
+                if fx.is_active() {
+                    let bg = Color32::from_rgba_unmultiplied(
+                        fx.bg_color[0],
+                        fx.bg_color[1],
+                        fx.bg_color[2],
+                        fx.bg_color[3],
+                    );
+                    if fx.bg_color[3] > 0 {
+                        ui.painter().rect_filled(outer_rect, Rounding::ZERO, bg);
+                    }
+                    if fx.shadow_enabled {
+                        let rad = Rounding::same((fx.corner_radius * self.editor_zoom).max(0.0));
+                        let shadow_rect = canvas_rect.translate(vec2(0.0, 6.0 * self.editor_zoom));
+                        for i in 1..=3 {
+                            let expand = (i as f32) * 4.5 * self.editor_zoom;
+                            let alpha = 42 / i as u8;
+                            ui.painter().rect_filled(
+                                shadow_rect.expand(expand),
+                                rad,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+                            );
+                        }
+                    }
+                }
 
                 ui.painter().image(
                     tex.id(),
@@ -4451,13 +5193,35 @@ impl RustyShotApp {
                 }
 
                 let clipped = ui.painter().with_clip_rect(canvas_rect);
-                paint_annotations_egui(&clipped, &self.history.items, origin, self.editor_zoom);
+                let img_bounds = Some([raw_img.width() as f32, raw_img.height() as f32]);
+                paint_annotations_egui_with_bounds(
+                    &clipped,
+                    &self.history.items,
+                    origin,
+                    self.editor_zoom,
+                    img_bounds,
+                );
                 if let Some(ref item) = self.in_progress_item {
-                    paint_annotations_egui(
+                    paint_annotations_egui_with_bounds(
                         &clipped,
                         std::slice::from_ref(item),
                         origin,
                         self.editor_zoom,
+                        img_bounds,
+                    );
+                }
+                if fx.border_width > 0.25 {
+                    let bcol = Color32::from_rgba_unmultiplied(
+                        fx.border_color[0],
+                        fx.border_color[1],
+                        fx.border_color[2],
+                        fx.border_color[3],
+                    );
+                    let rad = Rounding::same((fx.corner_radius * self.editor_zoom).max(0.0));
+                    ui.painter().rect_stroke(
+                        canvas_rect,
+                        rad,
+                        Stroke::new((fx.border_width * self.editor_zoom).max(0.75), bcol),
                     );
                 }
                 if let Some(cr) = self.editor_crop_rect {
@@ -4556,21 +5320,49 @@ impl RustyShotApp {
             self.in_progress_item = None;
             self.editor_crop_rect = None;
             self.editor_crop_anchor = None;
+            self.editor_effects = ImageEffects::default();
+            self.editor_show_effects = false;
             self.pending_text_pos = None;
+        } else if do_ocr
+            && let Some(ref base) = self.working_image
+        {
+            let img = if self.history.items.is_empty() {
+                base.clone()
+            } else {
+                render_annotations_to_image(base, &self.history.items)
+            };
+            self.spawn_ocr_on_image(ctx, img);
+        } else if do_qr
+            && let Some(ref base) = self.working_image
+        {
+            let img = base.clone();
+            self.run_qr_on_image(&img);
         } else if do_pin
             && let Some(ref base) = self.working_image
         {
             let rendered = render_annotations_to_image(base, &self.history.items);
-            self.pin_image(rendered);
+            let final_img = if self.editor_effects.is_active() {
+                apply_image_effects(&rendered, &self.editor_effects)
+            } else {
+                rendered
+            };
+            self.pin_image(final_img);
         } else if do_copy
             && let Some(ref base) = self.working_image
         {
             let annotated;
-            let target = if self.history.items.is_empty() {
+            let mid = if self.history.items.is_empty() {
                 base
             } else {
                 annotated = render_annotations_to_image(base, &self.history.items);
                 &annotated
+            };
+            let effected;
+            let target = if self.editor_effects.is_active() {
+                effected = apply_image_effects(mid, &self.editor_effects);
+                &effected
+            } else {
+                mid
             };
             match copy_image_to_clipboard(target) {
                 Ok(()) => self.set_toast("Copied annotated image to clipboard"),
@@ -4580,7 +5372,12 @@ impl RustyShotApp {
             && let Some(ref base) = self.working_image
         {
             let rendered = render_annotations_to_image(base, &self.history.items);
-            self.finalize_captured_image_with_opts(ctx, rendered, "Edited", false, true, false);
+            let final_img = if self.editor_effects.is_active() {
+                apply_image_effects(&rendered, &self.editor_effects)
+            } else {
+                rendered
+            };
+            self.finalize_captured_image_with_opts(ctx, final_img, "Edited", false, true, false);
         } else if do_upload
             && let Some(ref base) = self.working_image
         {
@@ -4592,7 +5389,12 @@ impl RustyShotApp {
                 self.set_toast(err);
             } else {
                 let rendered = render_annotations_to_image(base, &self.history.items);
-                self.finalize_captured_image_with_opts(ctx, rendered, "Edited", false, true, true);
+                let final_img = if self.editor_effects.is_active() {
+                    apply_image_effects(&rendered, &self.editor_effects)
+                } else {
+                    rendered
+                };
+                self.finalize_captured_image_with_opts(ctx, final_img, "Edited", false, true, true);
             }
         } else if do_save_as
             && let Some(ref base) = self.working_image
@@ -4603,11 +5405,18 @@ impl RustyShotApp {
                 .save_file()
         {
             let annotated;
-            let target = if self.history.items.is_empty() {
+            let mid = if self.history.items.is_empty() {
                 base
             } else {
                 annotated = render_annotations_to_image(base, &self.history.items);
                 &annotated
+            };
+            let effected;
+            let target = if self.editor_effects.is_active() {
+                effected = apply_image_effects(mid, &self.editor_effects);
+                &effected
+            } else {
+                mid
             };
             let fmt = if path
                 .extension()
@@ -4774,6 +5583,69 @@ impl eframe::App for RustyShotApp {
                 }
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
+        }
+
+        // Poll async OCR text extraction
+        let ocr_poll = self.ocr_rx.as_ref().map(|rx| rx.try_recv());
+        match ocr_poll {
+            Some(Ok(res)) => {
+                self.ocr_rx = None;
+                match res {
+                    Ok(text) => {
+                        let char_count = text.chars().count();
+                        let _ = copy_text_to_clipboard(&text);
+                        let preview: String = text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(48)
+                            .collect();
+                        self.set_toast(format!("OCR copied ({char_count} chars): {preview}"));
+                    }
+                    Err(e) => self.set_toast(e),
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.ocr_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) if !self.window_hidden_in_tray => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+        }
+
+        // Poll active scrolling capture
+        let scroll_poll = self.active_scroll.as_ref().map(|h| h.rx.try_recv());
+        match scroll_poll {
+            Some(Ok(res)) => {
+                self.active_scroll = None;
+                self.restore_window_visibility_after_capture(ctx);
+                match res {
+                    Ok(img) => {
+                        let open_ed = self.config.after_capture_open_editor;
+                        self.finalize_captured_image(ctx, img, "scroll", open_ed);
+                        if open_ed && cfg!(target_os = "windows") && self.hwnd != 0 {
+                            self.window_hidden_in_tray = false;
+                            win32_show_noactivate(self.hwnd);
+                            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                            self.uncloak_countdown = 3;
+                            self.uncloak_focus = true;
+                            ctx.request_repaint();
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("Scrolling capture failed: {e}")),
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.active_scroll = None;
+                self.restore_window_visibility_after_capture(ctx);
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            None => {}
         }
 
         // Poll async recording finalization

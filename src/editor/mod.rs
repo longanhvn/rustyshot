@@ -16,6 +16,7 @@ pub enum ToolKind {
     Text,
     Pixelate,
     Blur,
+    Spotlight,
 }
 
 impl ToolKind {
@@ -31,6 +32,7 @@ impl ToolKind {
             Self::Text => "Text",
             Self::Pixelate => "Pixelate",
             Self::Blur => "Blur",
+            Self::Spotlight => "Spotlight",
         }
     }
 
@@ -46,6 +48,58 @@ impl ToolKind {
             Self::Text => "T",
             Self::Pixelate => "▦",
             Self::Blur => "🌫",
+            Self::Spotlight => "🔦",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageEffects {
+    pub padding: u32,
+    pub corner_radius: f32,
+    pub border_width: f32,
+    pub border_color: [u8; 4],
+    pub shadow_enabled: bool,
+    pub bg_color: [u8; 4],
+}
+
+impl Default for ImageEffects {
+    fn default() -> Self {
+        Self {
+            padding: 0,
+            corner_radius: 0.0,
+            border_width: 0.0,
+            border_color: [255, 255, 255, 220],
+            shadow_enabled: false,
+            bg_color: [30, 41, 59, 255],
+        }
+    }
+}
+
+impl ImageEffects {
+    pub fn is_active(&self) -> bool {
+        self.padding > 0 || self.corner_radius > 0.5 || self.border_width > 0.25 || self.shadow_enabled
+    }
+
+    pub fn clean_card() -> Self {
+        Self {
+            padding: 28,
+            corner_radius: 12.0,
+            border_width: 1.0,
+            border_color: [255, 255, 255, 70],
+            shadow_enabled: true,
+            bg_color: [30, 41, 59, 255],
+        }
+    }
+
+    pub fn light_frame() -> Self {
+        Self {
+            padding: 24,
+            corner_radius: 10.0,
+            border_width: 2.0,
+            border_color: [203, 213, 225, 255],
+            shadow_enabled: true,
+            bg_color: [241, 245, 249, 255],
         }
     }
 }
@@ -121,13 +175,64 @@ impl Default for AnnotationHistory {
 
 /// Paint annotations onto an egui Painter given image->screen transform:
 /// screen_pos = origin + image_pos * zoom
-pub fn paint_annotations_egui(
+/// Optional `image_size` lets Spotlight dim the area outside the spotlight rectangle(s).
+pub fn paint_annotations_egui_with_bounds(
     painter: &Painter,
     items: &[AnnotationItem],
     origin: Pos2,
     zoom: f32,
+    image_size: Option<[f32; 2]>,
 ) {
     let to_screen = |pt: [f32; 2]| -> Pos2 { pos2(origin.x + pt[0] * zoom, origin.y + pt[1] * zoom) };
+
+    // Spotlight pass: dim outside the spotlight region(s) before drawing vector annotations
+    let spotlights: Vec<Rect> = items
+        .iter()
+        .filter(|it| it.kind == ToolKind::Spotlight && it.points.len() >= 2)
+        .filter_map(|it| {
+            let (Some(&a), Some(&b)) = (it.points.first(), it.points.last()) else {
+                return None;
+            };
+            let r = Rect::from_two_pos(to_screen(a), to_screen(b));
+            if r.width() >= 2.0 && r.height() >= 2.0 {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !spotlights.is_empty()
+        && let Some([iw, ih]) = image_size
+    {
+        let full = Rect::from_min_size(origin, vec2(iw * zoom, ih * zoom));
+        let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 145);
+        // Simple fast cutout using first spotlight; for multiple spotlights show all bright outlines
+        if spotlights.len() == 1
+            && let Some(&sr) = spotlights.first()
+        {
+            let sr = sr.intersect(full);
+            if sr.is_positive() {
+                painter.rect_filled(Rect::from_min_max(full.min, pos2(full.max.x, sr.min.y)), 0.0, dim);
+                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.max.y), full.max), 0.0, dim);
+                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, sr.min.y), pos2(sr.min.x, sr.max.y)), 0.0, dim);
+                painter.rect_filled(Rect::from_min_max(pos2(sr.max.x, sr.min.y), pos2(full.max.x, sr.max.y)), 0.0, dim);
+            }
+        } else {
+            // Multiple spotlights: draw dim overlay across strips outside their bounding union
+            // (exported pixels handle exact per-rect union cutout accurately)
+            let mut union = Rect::NOTHING;
+            for sr in &spotlights {
+                union = union.union(*sr);
+            }
+            let union = union.intersect(full);
+            if union.is_positive() {
+                painter.rect_filled(Rect::from_min_max(full.min, pos2(full.max.x, union.min.y)), 0.0, dim);
+                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, union.max.y), full.max), 0.0, dim);
+                painter.rect_filled(Rect::from_min_max(pos2(full.min.x, union.min.y), pos2(union.min.x, union.max.y)), 0.0, dim);
+                painter.rect_filled(Rect::from_min_max(pos2(union.max.x, union.min.y), pos2(full.max.x, union.max.y)), 0.0, dim);
+            }
+        }
+    }
 
     for item in items {
         let col = Color32::from_rgba_unmultiplied(
@@ -265,6 +370,20 @@ pub fn paint_annotations_egui(
                     }
                 }
             }
+            ToolKind::Spotlight => {
+                if item.points.len() >= 2
+                    && let (Some(&first), Some(&last)) = (item.points.first(), item.points.last())
+                {
+                    let a = to_screen(first);
+                    let b = to_screen(last);
+                    let rect = Rect::from_two_pos(a, b);
+                    painter.rect_stroke(
+                        rect,
+                        Rounding::same(2.0),
+                        Stroke::new((1.8 * zoom).clamp(1.2, 3.5), col),
+                    );
+                }
+            }
             ToolKind::Select => {}
         }
     }
@@ -323,7 +442,57 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
         }
     }
 
-    // Second pass: Vector strokes, shapes, arrows, badges, text
+    // Second pass: Spotlight dim outside spotlight rect(s)
+    let spotlight_rects: Vec<([u32; 4], [u8; 4])> = items
+        .iter()
+        .filter(|it| it.kind == ToolKind::Spotlight && it.points.len() >= 2)
+        .filter_map(|it| {
+            let (Some(&p0), Some(&p1)) = (it.points.first(), it.points.last()) else {
+                return None;
+            };
+            if !p0[0].is_finite() || !p0[1].is_finite() || !p1[0].is_finite() || !p1[1].is_finite() {
+                return None;
+            }
+            let min_x = p0[0].min(p1[0]).max(0.0) as u32;
+            let min_y = p0[1].min(p1[1]).max(0.0) as u32;
+            let max_x = p0[0].max(p1[0]).max(0.0) as u32;
+            let max_y = p0[1].max(p1[1]).max(0.0) as u32;
+            if max_x > min_x && max_y > min_y {
+                Some(([min_x, min_y, max_x, max_y], it.color))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !spotlight_rects.is_empty() {
+        let img_w = out.width();
+        let img_h = out.height();
+        let dim_a = 145.0 / 255.0_f32;
+        let keep = 1.0 - dim_a;
+        for py in 0..img_h {
+            for px in 0..img_w {
+                let inside = spotlight_rects
+                    .iter()
+                    .any(|([x0, y0, x1, y1], _)| px >= *x0 && px < *x1 && py >= *y0 && py < *y1);
+                if !inside {
+                    let p = out.get_pixel_mut(px, py);
+                    p.0[0] = (p.0[0] as f32 * keep).round() as u8;
+                    p.0[1] = (p.0[1] as f32 * keep).round() as u8;
+                    p.0[2] = (p.0[2] as f32 * keep).round() as u8;
+                }
+            }
+        }
+        for ([x0, y0, x1, y1], col_arr) in &spotlight_rects {
+            let border = Rgba(*col_arr);
+            let r = 1.0_f32;
+            draw_thick_line(&mut out, [*x0 as f32, *y0 as f32], [*x1 as f32, *y0 as f32], r, border);
+            draw_thick_line(&mut out, [*x1 as f32, *y0 as f32], [*x1 as f32, *y1 as f32], r, border);
+            draw_thick_line(&mut out, [*x1 as f32, *y1 as f32], [*x0 as f32, *y1 as f32], r, border);
+            draw_thick_line(&mut out, [*x0 as f32, *y1 as f32], [*x0 as f32, *y0 as f32], r, border);
+        }
+    }
+
+    // Third pass: Vector strokes, shapes, arrows, badges, text
     for item in items {
         let col = Rgba(item.color);
         let radius = (item.stroke_width * 0.5).max(1.0);
@@ -425,7 +594,131 @@ pub fn render_annotations_to_image(base: &RgbaImage, items: &[AnnotationItem]) -
                     draw_rich_text(&mut out, p[0], p[1], font_px, &item.text, col);
                 }
             }
-            ToolKind::Pixelate | ToolKind::Blur | ToolKind::Select => {}
+            ToolKind::Pixelate | ToolKind::Blur | ToolKind::Spotlight | ToolKind::Select => {}
+        }
+    }
+
+    out
+}
+
+/// Signed distance from point (px, py) to a rounded rectangle centered at (cx, cy)
+/// with half-extents (hx, hy) and corner radius r. Negative inside, positive outside.
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - hx + r;
+    let qy = (py - cy).abs() - hy + r;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let outside = (ox * ox + oy * oy).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+/// Apply padding, background color, rounded corners, drop shadow, and border to an image.
+pub fn apply_image_effects(img: &RgbaImage, fx: &ImageEffects) -> RgbaImage {
+    if !fx.is_active() {
+        return img.clone();
+    }
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+
+    let shadow_margin: u32 = if fx.shadow_enabled { 20 } else { 0 };
+    let pad = fx.padding.max(shadow_margin).min(120);
+    let out_w = w.saturating_add(pad.saturating_mul(2));
+    let out_h = h.saturating_add(pad.saturating_mul(2));
+    let bg = Rgba(fx.bg_color);
+    let mut out = RgbaImage::from_pixel(out_w, out_h, bg);
+
+    let max_r = (w.min(h) as f32 * 0.5).max(0.0);
+    let r = fx.corner_radius.clamp(0.0, max_r);
+    let bw = fx.border_width.clamp(0.0, 24.0);
+    let img_x0 = pad as f32;
+    let img_y0 = pad as f32;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let cx = img_x0 + hx;
+    let cy = img_y0 + hy;
+
+    // 1. Soft drop shadow behind the rounded image rectangle
+    if fx.shadow_enabled {
+        let shadow_y_off = 6.0_f32;
+        let shadow_spread = 16.0_f32;
+        let scy = cy + shadow_y_off;
+        for py in 0..out_h {
+            let fy = py as f32 + 0.5;
+            for px in 0..out_w {
+                let fx_p = px as f32 + 0.5;
+                let d = rounded_rect_sdf(fx_p, fy, cx, scy, hx, hy, r);
+                if d < shadow_spread {
+                    let norm = (d / shadow_spread).clamp(0.0, 1.0);
+                    let falloff = (1.0 - norm) * (1.0 - norm);
+                    let sa = (falloff * 115.0).round() as u8;
+                    if sa > 0 {
+                        blend_pixel(&mut out, px as i32, py as i32, Rgba([0, 0, 0, sa]));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Copy image pixels clipped to anti-aliased rounded rect
+    for py in 0..h {
+        let dst_y = pad.saturating_add(py);
+        let fy = dst_y as f32 + 0.5;
+        for px in 0..w {
+            let dst_x = pad.saturating_add(px);
+            let src = *img.get_pixel(px, py);
+            if r <= 0.5 {
+                blend_pixel(&mut out, dst_x as i32, dst_y as i32, src);
+            } else {
+                let fx_p = dst_x as f32 + 0.5;
+                let d = rounded_rect_sdf(fx_p, fy, cx, cy, hx, hy, r);
+                if d <= -0.5 {
+                    blend_pixel(&mut out, dst_x as i32, dst_y as i32, src);
+                } else if d < 0.5 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    let a = (src.0[3] as f32 * cov).round() as u8;
+                    if a > 0 {
+                        blend_pixel(
+                            &mut out,
+                            dst_x as i32,
+                            dst_y as i32,
+                            Rgba([src.0[0], src.0[1], src.0[2], a]),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Anti-aliased rounded border around the image
+    if bw > 0.25 {
+        let bcol = fx.border_color;
+        let half_b = bw * 0.5;
+        let min_x = (pad as f32 - bw - 1.0).floor().max(0.0) as u32;
+        let max_x = (pad as f32 + w as f32 + bw + 1.0).ceil().min(out_w as f32) as u32;
+        let min_y = (pad as f32 - bw - 1.0).floor().max(0.0) as u32;
+        let max_y = (pad as f32 + h as f32 + bw + 1.0).ceil().min(out_h as f32) as u32;
+        for py in min_y..max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let fx_p = px as f32 + 0.5;
+                let d = rounded_rect_sdf(fx_p, fy, cx, cy, hx, hy, r).abs();
+                let cov = (half_b + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = (bcol[3] as f32 * cov).round() as u8;
+                    if a > 0 {
+                        blend_pixel(
+                            &mut out,
+                            px as i32,
+                            py as i32,
+                            Rgba([bcol[0], bcol[1], bcol[2], a]),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -930,5 +1223,38 @@ mod tests {
         ];
         let rendered = render_annotations_to_image(&base, &items);
         assert_eq!(rendered.dimensions(), (32, 32));
+    }
+
+    #[test]
+    fn test_spotlight_keeps_inside_bright_and_dims_outside() {
+        let base: RgbaImage = ImageBuffer::from_pixel(60, 60, Rgba([200, 200, 200, 255]));
+        let items = vec![AnnotationItem {
+            kind: ToolKind::Spotlight,
+            points: vec![[20.0, 20.0], [40.0, 40.0]],
+            color: [56, 189, 248, 255],
+            stroke_width: 2.0,
+            text: String::new(),
+            step_number: 0,
+        }];
+        let rendered = render_annotations_to_image(&base, &items);
+        // Inside spotlight stays bright
+        assert_eq!(rendered.get_pixel(30, 30).0[0], 200);
+        // Outside spotlight is dimmed
+        assert!(rendered.get_pixel(5, 5).0[0] < 120);
+    }
+
+    #[test]
+    fn test_apply_image_effects_clean_card_expands_canvas() {
+        let base: RgbaImage = ImageBuffer::from_pixel(100, 80, Rgba([255, 0, 0, 255]));
+        let noop = apply_image_effects(&base, &ImageEffects::default());
+        assert_eq!(noop.dimensions(), (100, 80));
+
+        let fx = ImageEffects::clean_card();
+        let out = apply_image_effects(&base, &fx);
+        assert_eq!(out.dimensions(), (100 + fx.padding * 2, 80 + fx.padding * 2));
+        // Center pixel stays red
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() / 2).0, [255, 0, 0, 255]);
+        // Far top-left corner matches background color
+        assert_eq!(out.get_pixel(0, 0).0, fx.bg_color);
     }
 }

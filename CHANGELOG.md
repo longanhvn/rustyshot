@@ -2,6 +2,50 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.44] - 2026-12-25
+### Đợt 3 học từ ShareX: OCR (Windows native), Quét mã QR & Chụp cuộn (Scrolling Capture)
+- **Trích xuất chữ — OCR (`src/tools/mod.rs`, `src/tray/mod.rs`, `src/app.rs`):**
+  - Thêm thẻ **🔤 OCR Text** trên tab Capture, mục **OCR Extract Text** trong Tray menu, và nút **🔤 OCR** trên thanh công cụ **Region Overlay** + **Editor**.
+  - Trên Windows 10/11: gọi thẳng **Windows.Media.Ocr.OcrEngine** của hệ điều hành (chạy ẩn không nháy console, xuất UTF-8 đầy đủ tiếng Việt/Anh, **0 byte** thư viện nặng kèm theo exe).
+  - Trên Linux/macOS: gọi `tesseract` CLI nếu có cài sẵn (`vie+eng`, fallback `eng`).
+  - Chạy trên luồng nền (`ocr_rx`) để không đơ UI; tự copy kết quả vào clipboard và hiện toast xem trước.
+- **Quét mã QR (`src/tools/mod.rs`, `src/tray/mod.rs`, `src/app.rs`):**
+  - Tích hợp crate thuần Rust `rqrr = "0.9"` (siêu nhẹ, không phụ thuộc C/DLL ngoài).
+  - Hỗ trợ giải mã 1 hoặc nhiều mã QR trong vùng chọn, tự nối dòng và copy thẳng vào clipboard.
+  - Có mặt ở tab Capture (**📷 Scan QR**), Tray menu (**Scan QR Code**), thanh công cụ Overlay (**📷 QR**), và Editor (**📷 QR**).
+- **Chụp cuộn dọc — Scrolling Capture (`src/tools/mod.rs`, `src/tray/mod.rs`, `src/app.rs`):**
+  - Thêm thẻ **📜 Scroll Capture** trên tab Capture và mục **Scrolling Capture** trong Tray menu.
+  - Tự động gửi thao tác cuộn chuột xuống tâm vùng chọn (`SetCursorPos` + `mouse_event` trên Windows; `xdotool` trên Linux), so khớp chồng lấp dọc coarse-to-fine (bỏ qua mép 10% tránh lệch do scrollbar), tự dừng khi chạm đáy (2 frame trùng), đủ tối đa 25 frame / 16.384 px hoặc khi người dùng bấm **⏹ Stop** trên banner trạng thái.
+  - Tự ghép dọc thành ảnh hoàn chỉnh và đi qua luồng lưu/copy/mở Editor sẵn có (giữ nguyên quy tắc tên file chữ thường).
+
+## [0.43] - 2026-12-25
+### Đợt 2 học từ ShareX: Spotlight & Hiệu ứng ảnh trong Editor (Padding / Bo góc / Đổ bóng / Viền)
+- **Công cụ Spotlight (`src/editor/mod.rs`, `src/app.rs`):**
+  - Thêm `ToolKind::Spotlight` (`🔦`) trên thanh công cụ **Region Overlay** và **Editor**.
+  - Làm tối phần xung quanh (`alpha 145`) và vẽ viền nổi bật quanh vùng được chọn; hỗ trợ nhiều vùng Spotlight khi xuất ảnh (kèm `paint_annotations_egui_with_bounds()` để xem trước trực tiếp trên cả overlay và editor).
+  - Tự động áp dụng lớp Spotlight trước các annotation vector (mũi tên, chữ, đánh số bước) để chú thích luôn nổi rõ.
+- **Hiệu ứng ảnh trong Editor (`src/editor/mod.rs`, `src/app.rs`):**
+  - Thêm struct `ImageEffects` và bộ render thuần Rust `apply_image_effects()` dùng SDF bo góc mượt, đổ bóng mềm (drop shadow), viền chống răng cưa và màu nền padding.
+  - Thêm nút **✨ Effects** trên thanh công cụ thứ hai trong Editor để mở/đóng bảng hiệu ứng gọn gàng gồm: preset nhanh (**Reset**, **Clean Card / Thẻ tối**, **Light Frame / Khung sáng**), thanh trượt **Pad / Radius / Border**, tuỳ chọn **Shadow**, và 5 màu nền nhanh (Dark Slate, Light, Deep Blue, Deep Teal, Transparent).
+  - Xem trước nền padding, đổ bóng và viền trực tiếp bằng `egui::Painter` (không lag khi kéo slider, giữ nguyên toạ độ crop/annotation) và áp dụng đúng từng pixel khi **Copy / Pin / Save / Save As / Upload**.
+- **Kiểm chứng:** `20/20` unit tests pass (thêm test `test_spotlight_keeps_inside_bright_and_dims_outside` và `test_apply_image_effects_clean_card_expands_canvas`); strict clippy `--bin rustyshot` 0 warning trên Linux và `x86_64-pc-windows-gnu`.
+
+## [0.42] - 2026-12-25
+### Đợt 1 học từ Lightshot & ShareX: Last Region, phím tắt nhanh trên Overlay & Thước đo màn hình (Ruler)
+- **Capture Last Region (`src/storage/mod.rs`, `src/tray/mod.rs`, `src/app.rs`):**
+  - Thêm `last_region: Option<[u32; 4]>` vào `RustyShotConfig` (tương thích ngược với config cũ mặc định `None`, kèm unit test).
+  - Tự động lưu vùng chọn gần nhất mỗi khi Copy / Save / Upload / Pin / Editor / Record Region; kẹp biên an toàn theo kích thước màn hình hiện tại khi chụp lại.
+  - Thêm mục **Capture Last Region** trong menu khay hệ thống (Tray) và thẻ **🔁 Last Region** trên tab Capture.
+- **Phím tắt tức thì trên Region Overlay kiểu Lightshot (`src/app.rs`):**
+  - `Ctrl+A`: kéo vùng chọn ra toàn bộ màn hình ngay lập tức.
+  - `Ctrl+D` (kèm nút **☁ Upload** trên thanh công cụ overlay): upload thẳng vùng chọn lên FTP/FTPS/SFTP và copy link, bỏ qua bước mở Editor.
+  - Giữ `Ctrl` khi thả chuột sau khi kéo vùng chọn: copy ảnh ngay lập tức (0 click thêm).
+  - Thêm `Ctrl+C` (Copy) và `Ctrl+S` (Save) trực tiếp khi đang có vùng chọn trên overlay; cập nhật dòng hướng dẫn và tooltip phím tắt.
+- **Thước đo màn hình (`Ruler`) (`src/tray/mod.rs`, `src/app.rs`):**
+  - Thêm mục **Screen Ruler** trong Tray menu và thẻ **📏 Ruler** trên tab Capture.
+  - Kéo hoặc bấm 2 điểm trên màn hình để đo trực tiếp khoảng cách `L (px)`, `ΔX`, `ΔY` và góc `∠ (°)` kèm đường gióng vuông góc.
+  - Nhấn `C` hoặc `Enter` để sao chép kết quả đo vào clipboard; nhấn `Esc` để xoá điểm đo / thoát.
+
 ## [0.41] - 2026-12-21
 ### Kiến trúc sự kiện nền 0% CPU idle, sửa lỗi chụp toàn màn hình/Editor, cứng hóa FTP/SFTP/Storage/Recorder & nâng cấp chất lượng sau Check/QC/QA
 - **Chuyển Tray/Hotkey/Single-Instance sang event-driven (`src/main.rs`, `src/tray/mod.rs`, `src/app.rs`):**

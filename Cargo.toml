@@ -1,6 +1,6 @@
 [package]
 name = "rustyshot"
-version = "0.41.0"
+version = "0.44.0"
 edition = "2024"
 description = "Fast, lightweight, cross-platform screenshot, screen recorder & annotation tool written in pure Rust"
 license = "MIT"
@@ -26,6 +26,7 @@ ring = "0.17"
 openh264 = "0.9"
 mp4 = "0.14"
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+rqrr = "0.9"
 
 [build-dependencies]
 winresource = "0.1"

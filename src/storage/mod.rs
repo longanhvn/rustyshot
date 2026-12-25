@@ -171,6 +171,7 @@ pub struct RustyShotConfig {
     pub ftp: FtpConfig,
     pub picked_colors: Vec<String>,
     pub recent_captures: Vec<CaptureRecord>,
+    pub last_region: Option<[u32; 4]>,
 }
 
 pub fn portable_data_dir() -> PathBuf {
@@ -208,6 +209,7 @@ impl Default for RustyShotConfig {
             ftp: FtpConfig::default(),
             picked_colors: Vec::new(),
             recent_captures: Vec::new(),
+            last_region: None,
         }
     }
 }
@@ -431,12 +433,18 @@ mod tests {
 
     #[test]
     fn test_config_roundtrip() {
-        let cfg = RustyShotConfig::default();
+        let mut cfg = RustyShotConfig::default();
+        assert_eq!(cfg.last_region, None);
+        cfg.last_region = Some([10, 20, 300, 200]);
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: RustyShotConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.format, ImageFormatChoice::Png);
         assert_eq!(parsed.jpeg_quality, 92);
         assert!(parsed.auto_copy_clipboard);
+        assert_eq!(parsed.last_region, Some([10, 20, 300, 200]));
+        // Legacy JSON without last_region still loads with default None
+        let legacy: RustyShotConfig = serde_json::from_str("{}").expect("legacy deserialize");
+        assert_eq!(legacy.last_region, None);
     }
 
     #[test]

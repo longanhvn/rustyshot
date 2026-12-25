@@ -8,11 +8,16 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     CaptureRegion,
+    CaptureLastRegion,
     CaptureFullscreen,
     CaptureWindow,
     ToggleRecord,
     RecordRegion,
     ColorPicker,
+    Ruler,
+    OcrExtract,
+    ScanQr,
+    ScrollingCapture,
     OpenFolder,
     ShowApp,
     Quit,
@@ -33,11 +38,16 @@ pub fn generate_app_icon_rgba() -> (Vec<u8>, u32, u32) {
 pub struct TrayController {
     _tray: TrayIcon,
     id_region: MenuId,
+    id_last_region: MenuId,
     id_fullscreen: MenuId,
     id_window: MenuId,
     id_record: MenuId,
     id_record_region: MenuId,
     id_color_picker: MenuId,
+    id_ruler: MenuId,
+    id_ocr: MenuId,
+    id_qr: MenuId,
+    id_scroll: MenuId,
     id_open_folder: MenuId,
     id_show: MenuId,
     id_quit: MenuId,
@@ -53,31 +63,46 @@ impl TrayController {
         }
         let menu = Menu::new();
         let item_region = MenuItem::new("Capture Region", true, None);
+        let item_last_region = MenuItem::new("Capture Last Region", true, None);
         let item_fullscreen = MenuItem::new("Capture Fullscreen", true, None);
         let item_window = MenuItem::new("Capture Window", true, None);
         let item_record = MenuItem::new("Start / Stop Recording", true, None);
         let item_record_region = MenuItem::new("Record Region", true, None);
         let item_color_picker = MenuItem::new("Screen Color Picker", true, None);
+        let item_ruler = MenuItem::new("Screen Ruler", true, None);
+        let item_ocr = MenuItem::new("OCR Extract Text", true, None);
+        let item_qr = MenuItem::new("Scan QR Code", true, None);
+        let item_scroll = MenuItem::new("Scrolling Capture", true, None);
         let item_folder = MenuItem::new("Open Screenshots Folder", true, None);
         let item_show = MenuItem::new("Show RustyShot", true, None);
         let item_quit = MenuItem::new("Quit RustyShot", true, None);
 
         let id_region = item_region.id().clone();
+        let id_last_region = item_last_region.id().clone();
         let id_fullscreen = item_fullscreen.id().clone();
         let id_window = item_window.id().clone();
         let id_record = item_record.id().clone();
         let id_record_region = item_record_region.id().clone();
         let id_color_picker = item_color_picker.id().clone();
+        let id_ruler = item_ruler.id().clone();
+        let id_ocr = item_ocr.id().clone();
+        let id_qr = item_qr.id().clone();
+        let id_scroll = item_scroll.id().clone();
         let id_open_folder = item_folder.id().clone();
         let id_show = item_show.id().clone();
         let id_quit = item_quit.id().clone();
 
         let _ = menu.append(&item_region);
+        let _ = menu.append(&item_last_region);
         let _ = menu.append(&item_fullscreen);
         let _ = menu.append(&item_window);
         let _ = menu.append(&item_record);
         let _ = menu.append(&item_record_region);
         let _ = menu.append(&item_color_picker);
+        let _ = menu.append(&item_ruler);
+        let _ = menu.append(&item_ocr);
+        let _ = menu.append(&item_qr);
+        let _ = menu.append(&item_scroll);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_folder);
         let _ = menu.append(&item_show);
@@ -97,11 +122,16 @@ impl TrayController {
         Ok(Self {
             _tray: tray,
             id_region,
+            id_last_region,
             id_fullscreen,
             id_window,
             id_record,
             id_record_region,
             id_color_picker,
+            id_ruler,
+            id_ocr,
+            id_qr,
+            id_scroll,
             id_open_folder,
             id_show,
             id_quit,
@@ -112,11 +142,16 @@ impl TrayController {
 #[derive(Clone)]
 pub struct TrayIdMap {
     id_region: MenuId,
+    id_last_region: MenuId,
     id_fullscreen: MenuId,
     id_window: MenuId,
     id_record: MenuId,
     id_record_region: MenuId,
     id_color_picker: MenuId,
+    id_ruler: MenuId,
+    id_ocr: MenuId,
+    id_qr: MenuId,
+    id_scroll: MenuId,
     id_open_folder: MenuId,
     id_show: MenuId,
     id_quit: MenuId,
@@ -126,6 +161,8 @@ impl TrayIdMap {
     pub fn action_for(&self, id: &MenuId) -> Option<TrayAction> {
         if *id == self.id_region {
             Some(TrayAction::CaptureRegion)
+        } else if *id == self.id_last_region {
+            Some(TrayAction::CaptureLastRegion)
         } else if *id == self.id_fullscreen {
             Some(TrayAction::CaptureFullscreen)
         } else if *id == self.id_window {
@@ -136,6 +173,14 @@ impl TrayIdMap {
             Some(TrayAction::RecordRegion)
         } else if *id == self.id_color_picker {
             Some(TrayAction::ColorPicker)
+        } else if *id == self.id_ruler {
+            Some(TrayAction::Ruler)
+        } else if *id == self.id_ocr {
+            Some(TrayAction::OcrExtract)
+        } else if *id == self.id_qr {
+            Some(TrayAction::ScanQr)
+        } else if *id == self.id_scroll {
+            Some(TrayAction::ScrollingCapture)
         } else if *id == self.id_open_folder {
             Some(TrayAction::OpenFolder)
         } else if *id == self.id_show {
@@ -214,11 +259,16 @@ impl TrayController {
     pub fn id_map(&self) -> TrayIdMap {
         TrayIdMap {
             id_region: self.id_region.clone(),
+            id_last_region: self.id_last_region.clone(),
             id_fullscreen: self.id_fullscreen.clone(),
             id_window: self.id_window.clone(),
             id_record: self.id_record.clone(),
             id_record_region: self.id_record_region.clone(),
             id_color_picker: self.id_color_picker.clone(),
+            id_ruler: self.id_ruler.clone(),
+            id_ocr: self.id_ocr.clone(),
+            id_qr: self.id_qr.clone(),
+            id_scroll: self.id_scroll.clone(),
             id_open_folder: self.id_open_folder.clone(),
             id_show: self.id_show.clone(),
             id_quit: self.id_quit.clone(),
