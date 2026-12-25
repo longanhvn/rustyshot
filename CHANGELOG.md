@@ -2,6 +2,18 @@
 
 Tất cả các thay đổi đáng chú ý của **RustyShot** được ghi nhận tại đây.
 
+## [0.48] - 2026-12-25
+### Phím tắt toàn cục mới, Tự khởi động & Chỉnh UI Dashboard
+- **Phím tắt toàn cục cho công cụ mới (`src/storage/mod.rs`, `src/tray/mod.rs`, `src/app.rs`):**
+  - Thêm 4 tuỳ chọn hotkey toàn cục mới (để trống mặc định để tránh đụng phím): **Last Region**, **OCR Extract**, **Scan QR**, **Ruler**.
+  - Gộp logic đăng ký hotkey qua `HotkeySpecs` và helper chung `save_and_reregister_hotkeys()`; thêm nút xoá nhanh hotkey tuỳ chọn về trạng thái chưa gán.
+- **Tự khởi động cùng hệ thống (`src/app.rs`):**
+  - Thêm checkbox **Start with Windows / System** trong tab Settings (Windows dùng `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` qua `reg.exe` ẩn cửa sổ; Linux dùng `~/.config/autostart/rustyshot.desktop`), không thêm crate ngoài.
+- **Chỉnh gọn UI Dashboard (`src/app.rs`):**
+  - Thanh **After Capture** giãn đều theo chiều rộng lưới thẻ 3×4.
+  - Chuẩn hoá nhãn `Open after upload` → `Open After Upload`.
+  - Đổi icon **Record Region** từ `✂` sang `📹` để không trùng với **Region Capture**.
+
 ## [0.47] - 2026-12-25
 ### Sửa thanh công cụ Overlay bị tràn màn hình & lỗi taskbar khi quay video
 - **Thanh công cụ Region Overlay (`src/app.rs`):**

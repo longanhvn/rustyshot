@@ -198,6 +198,10 @@ pub struct HotkeyIdMap {
     pub region_id: Option<u32>,
     pub fullscreen_id: Option<u32>,
     pub record_id: Option<u32>,
+    pub last_region_id: Option<u32>,
+    pub ocr_id: Option<u32>,
+    pub qr_id: Option<u32>,
+    pub ruler_id: Option<u32>,
 }
 
 impl HotkeyIdMap {
@@ -208,10 +212,29 @@ impl HotkeyIdMap {
             Some(TrayAction::CaptureFullscreen)
         } else if self.record_id == Some(id) {
             Some(TrayAction::ToggleRecord)
+        } else if self.last_region_id == Some(id) {
+            Some(TrayAction::CaptureLastRegion)
+        } else if self.ocr_id == Some(id) {
+            Some(TrayAction::OcrExtract)
+        } else if self.qr_id == Some(id) {
+            Some(TrayAction::ScanQr)
+        } else if self.ruler_id == Some(id) {
+            Some(TrayAction::Ruler)
         } else {
             None
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HotkeySpecs {
+    pub region: String,
+    pub fullscreen: String,
+    pub record: String,
+    pub last_region: String,
+    pub ocr: String,
+    pub qr: String,
+    pub ruler: String,
 }
 
 pub fn install_event_handlers(
@@ -290,15 +313,15 @@ pub struct HotkeyController {
     region_hk: Option<HotKey>,
     fullscreen_hk: Option<HotKey>,
     record_hk: Option<HotKey>,
+    last_region_hk: Option<HotKey>,
+    ocr_hk: Option<HotKey>,
+    qr_hk: Option<HotKey>,
+    ruler_hk: Option<HotKey>,
     shared_ids: Arc<Mutex<HotkeyIdMap>>,
 }
 
 impl HotkeyController {
-    pub fn try_new(
-        region_spec: &str,
-        fullscreen_spec: &str,
-        record_spec: &str,
-    ) -> Result<(Self, String), String> {
+    pub fn try_new(specs: &HotkeySpecs) -> Result<(Self, String), String> {
         let manager =
             GlobalHotKeyManager::new().map_err(|e| format!("Global hotkey unavailable: {e}"))?;
         let mut ctrl = Self {
@@ -306,9 +329,13 @@ impl HotkeyController {
             region_hk: None,
             fullscreen_hk: None,
             record_hk: None,
+            last_region_hk: None,
+            ocr_hk: None,
+            qr_hk: None,
+            ruler_hk: None,
             shared_ids: Arc::new(Mutex::new(HotkeyIdMap::default())),
         };
-        let status = ctrl.reregister(region_spec, fullscreen_spec, record_spec);
+        let status = ctrl.reregister(specs);
         Ok((ctrl, status))
     }
 
@@ -316,81 +343,53 @@ impl HotkeyController {
         Arc::clone(&self.shared_ids)
     }
 
-    pub fn reregister(
-        &mut self,
-        region_spec: &str,
-        fullscreen_spec: &str,
-        record_spec: &str,
-    ) -> String {
-        if let Some(old) = self.region_hk.take() {
-            let _ = self.manager.unregister(old);
+    fn register_one(
+        manager: &GlobalHotKeyManager,
+        slot: &mut Option<HotKey>,
+        label: &str,
+        spec: &str,
+        notes: &mut Vec<String>,
+    ) {
+        if let Some(old) = slot.take() {
+            let _ = manager.unregister(old);
         }
-        if let Some(old) = self.fullscreen_hk.take() {
-            let _ = self.manager.unregister(old);
+        if let Some(hk) = parse_hotkey_spec(spec) {
+            match manager.register(hk) {
+                Ok(_) => {
+                    *slot = Some(hk);
+                    notes.push(format!("{label}: {spec}"));
+                }
+                Err(e) => {
+                    let short = if e.to_string().contains("already registered") {
+                        "in use"
+                    } else {
+                        "unavailable"
+                    };
+                    notes.push(format!("{label} ({spec}): {short}"));
+                }
+            }
+        } else if !spec.trim().is_empty() {
+            notes.push(format!("{label} ({spec}): invalid"));
         }
-        if let Some(old) = self.record_hk.take() {
-            let _ = self.manager.unregister(old);
-        }
+    }
 
+    pub fn reregister(&mut self, specs: &HotkeySpecs) -> String {
         let mut notes = Vec::new();
-        if let Some(hk) = parse_hotkey_spec(region_spec) {
-            match self.manager.register(hk) {
-                Ok(_) => {
-                    self.region_hk = Some(hk);
-                    notes.push(format!("Region: {region_spec}"));
-                }
-                Err(e) => {
-                    let short = if e.to_string().contains("already registered") {
-                        "in use"
-                    } else {
-                        "unavailable"
-                    };
-                    notes.push(format!("Region ({region_spec}): {short}"));
-                }
-            }
-        } else if !region_spec.trim().is_empty() {
-            notes.push(format!("Region ({region_spec}): invalid"));
-        }
-        if let Some(hk) = parse_hotkey_spec(fullscreen_spec) {
-            match self.manager.register(hk) {
-                Ok(_) => {
-                    self.fullscreen_hk = Some(hk);
-                    notes.push(format!("Fullscreen: {fullscreen_spec}"));
-                }
-                Err(e) => {
-                    let short = if e.to_string().contains("already registered") {
-                        "in use"
-                    } else {
-                        "unavailable"
-                    };
-                    notes.push(format!("Fullscreen ({fullscreen_spec}): {short}"));
-                }
-            }
-        } else if !fullscreen_spec.trim().is_empty() {
-            notes.push(format!("Fullscreen ({fullscreen_spec}): invalid"));
-        }
-        if let Some(hk) = parse_hotkey_spec(record_spec) {
-            match self.manager.register(hk) {
-                Ok(_) => {
-                    self.record_hk = Some(hk);
-                    notes.push(format!("Record: {record_spec}"));
-                }
-                Err(e) => {
-                    let short = if e.to_string().contains("already registered") {
-                        "in use"
-                    } else {
-                        "unavailable"
-                    };
-                    notes.push(format!("Record ({record_spec}): {short}"));
-                }
-            }
-        } else if !record_spec.trim().is_empty() {
-            notes.push(format!("Record ({record_spec}): invalid"));
-        }
+        Self::register_one(&self.manager, &mut self.region_hk, "Region", &specs.region, &mut notes);
+        Self::register_one(&self.manager, &mut self.fullscreen_hk, "Fullscreen", &specs.fullscreen, &mut notes);
+        Self::register_one(&self.manager, &mut self.record_hk, "Record", &specs.record, &mut notes);
+        Self::register_one(&self.manager, &mut self.last_region_hk, "Last Region", &specs.last_region, &mut notes);
+        Self::register_one(&self.manager, &mut self.ocr_hk, "OCR", &specs.ocr, &mut notes);
+        Self::register_one(&self.manager, &mut self.qr_hk, "QR", &specs.qr, &mut notes);
+        Self::register_one(&self.manager, &mut self.ruler_hk, "Ruler", &specs.ruler, &mut notes);
         if let Ok(mut ids) = self.shared_ids.lock() {
             ids.region_id = self.region_hk.map(|h| h.id());
             ids.fullscreen_id = self.fullscreen_hk.map(|h| h.id());
             ids.record_id = self.record_hk.map(|h| h.id());
+            ids.last_region_id = self.last_region_hk.map(|h| h.id());
+            ids.ocr_id = self.ocr_hk.map(|h| h.id());
+            ids.qr_id = self.qr_hk.map(|h| h.id());
+            ids.ruler_id = self.ruler_hk.map(|h| h.id());
         }
         if notes.is_empty() {
             "No global hotkeys registered".to_string()

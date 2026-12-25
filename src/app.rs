@@ -17,7 +17,7 @@ use crate::tools::{
     ScrollingCaptureHandle, decode_qr_from_image, run_ocr_on_image, start_scrolling_capture,
 };
 use crate::tray::{
-    HotkeyController, TrayAction, TrayController, install_event_handlers,
+    HotkeyController, HotkeySpecs, TrayAction, TrayController, install_event_handlers,
 };
 use crate::uploader::{test_ftp_connection, upload_file_to_ftp};
 use chrono::Local;
@@ -663,11 +663,134 @@ enum DragAction {
     DrawingAnnotation,
 }
 
+#[cfg(target_os = "windows")]
+fn is_run_at_startup_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "RustyShot",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("Cannot locate exe: {e}"))?;
+        let val = format!("\"{}\"", exe.to_string_lossy());
+        std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RustyShot",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &val,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to update startup registry: {e}"))?
+    } else {
+        std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "RustyShot",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to remove startup registry: {e}"))?
+    };
+    if out.status.success() || !enabled {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_desktop_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("autostart").join("rustyshot.desktop"))
+}
+
+#[cfg(target_os = "linux")]
+fn is_run_at_startup_enabled() -> bool {
+    linux_autostart_desktop_path()
+        .map(|p| p.exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+    let path = linux_autostart_desktop_path()
+        .ok_or_else(|| "Cannot resolve XDG config directory".to_string())?;
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("Cannot locate exe: {e}"))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create autostart dir: {e}"))?;
+        }
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=RustyShot\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            exe.to_string_lossy()
+        );
+        std::fs::write(&path, content)
+            .map_err(|e| format!("Failed to write autostart entry: {e}"))?;
+        Ok(())
+    } else {
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Failed to remove autostart entry: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn is_run_at_startup_enabled() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn set_run_at_startup(_enabled: bool) -> Result<(), String> {
+    Err("Run at startup is not supported on this OS".to_string())
+}
+
+fn hotkey_specs_from_config(cfg: &RustyShotConfig) -> HotkeySpecs {
+    HotkeySpecs {
+        region: cfg.region_hotkey.clone(),
+        fullscreen: cfg.fullscreen_hotkey.clone(),
+        record: cfg.record_hotkey.clone(),
+        last_region: cfg.last_region_hotkey.clone(),
+        ocr: cfg.ocr_hotkey.clone(),
+        qr: cfg.qr_hotkey.clone(),
+        ruler: cfg.ruler_hotkey.clone(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HotkeyTarget {
     Region,
     Fullscreen,
     Record,
+    LastRegion,
+    Ocr,
+    Qr,
+    Ruler,
 }
 
 #[derive(Clone, Debug)]
@@ -693,6 +816,7 @@ pub struct RustyShotApp {
     tray: Option<TrayController>,
     hotkeys: Option<HotkeyController>,
     hotkey_status: String,
+    run_at_startup: bool,
 
     mode: AppMode,
     active_tab: DashboardTab,
@@ -808,14 +932,12 @@ impl RustyShotApp {
         let (config, config_warnings) = storage.load_config_with_warnings();
 
         let tray = TrayController::try_new().ok();
-        let (hotkeys, hotkey_status) = match HotkeyController::try_new(
-            &config.region_hotkey,
-            &config.fullscreen_hotkey,
-            &config.record_hotkey,
-        ) {
+        let initial_specs = hotkey_specs_from_config(&config);
+        let (hotkeys, hotkey_status) = match HotkeyController::try_new(&initial_specs) {
             Ok((hk, st)) => (Some(hk), st),
             Err(e) => (None, e),
         };
+        let run_at_startup = is_run_at_startup_enabled();
 
         let active_color = Color32::from_rgba_unmultiplied(
             config.default_color[0],
@@ -931,6 +1053,7 @@ impl RustyShotApp {
             tray,
             hotkeys,
             hotkey_status,
+            run_at_startup,
             mode: AppMode::Dashboard,
             active_tab: DashboardTab::Capture,
             history_search: String::new(),
@@ -1033,6 +1156,38 @@ impl RustyShotApp {
         visuals.widgets.active.bg_fill = Color32::from_rgb(56, 189, 248);
         visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 80);
         ctx.set_visuals(visuals);
+    }
+
+    fn hotkey_value(&self, target: HotkeyTarget) -> &str {
+        match target {
+            HotkeyTarget::Region => &self.config.region_hotkey,
+            HotkeyTarget::Fullscreen => &self.config.fullscreen_hotkey,
+            HotkeyTarget::Record => &self.config.record_hotkey,
+            HotkeyTarget::LastRegion => &self.config.last_region_hotkey,
+            HotkeyTarget::Ocr => &self.config.ocr_hotkey,
+            HotkeyTarget::Qr => &self.config.qr_hotkey,
+            HotkeyTarget::Ruler => &self.config.ruler_hotkey,
+        }
+    }
+
+    fn set_hotkey_value(&mut self, target: HotkeyTarget, spec: String) {
+        match target {
+            HotkeyTarget::Region => self.config.region_hotkey = spec,
+            HotkeyTarget::Fullscreen => self.config.fullscreen_hotkey = spec,
+            HotkeyTarget::Record => self.config.record_hotkey = spec,
+            HotkeyTarget::LastRegion => self.config.last_region_hotkey = spec,
+            HotkeyTarget::Ocr => self.config.ocr_hotkey = spec,
+            HotkeyTarget::Qr => self.config.qr_hotkey = spec,
+            HotkeyTarget::Ruler => self.config.ruler_hotkey = spec,
+        }
+    }
+
+    fn save_and_reregister_hotkeys(&mut self) {
+        let _ = self.storage.save_config(&self.config);
+        let specs = hotkey_specs_from_config(&self.config);
+        if let Some(ref mut hk) = self.hotkeys {
+            self.hotkey_status = hk.reregister(&specs);
+        }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -2750,7 +2905,7 @@ impl RustyShotApp {
                         }
                         if capture_card_btn(
                             ui,
-                            tr(lang, "✂ Record Region", "✂ Quay theo vùng"),
+                            tr(lang, "📹 Record Region", "📹 Quay theo vùng"),
                             tr(lang, "Select area & Rec", "Chọn vùng & Quay"),
                             Color32::from_rgb(244, 63, 94),
                             card_w,
@@ -2856,6 +3011,7 @@ impl RustyShotApp {
                         .rounding(Rounding::same(6.0))
                         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 2.0).max(0.0));
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(tr(lang, "After Capture:", "Sau khi chụp:")).strong().size(11.5).color(Color32::from_rgb(148, 163, 184)));
                                 let mut changed = false;
@@ -2864,7 +3020,7 @@ impl RustyShotApp {
                                 changed |= ui.checkbox(&mut self.config.after_capture_open_editor, tr(lang, "Open Editor", "Mở Editor")).changed();
                                 changed |= ui.checkbox(&mut self.config.after_capture_auto_pin, tr(lang, "Pin", "Ghim ảnh")).changed();
                                 changed |= ui.checkbox(&mut self.config.ftp.auto_upload, "Upload FTP").changed();
-                                changed |= ui.checkbox(&mut self.config.ftp.open_after_upload, tr(lang, "Open after upload", "Mở link sau upload")).changed();
+                                changed |= ui.checkbox(&mut self.config.ftp.open_after_upload, tr(lang, "Open After Upload", "Mở Link Sau Upload")).changed();
                                 if changed {
                                     let _ = self.storage.save_config(&self.config);
                                 }
@@ -3107,6 +3263,28 @@ impl RustyShotApp {
                         }
                         ui.checkbox(&mut self.config.hide_window_on_capture, tr(lang, "Hide RustyShot window before capture", "Ẩn cửa sổ RustyShot trước khi chụp"));
                         ui.checkbox(&mut self.config.minimize_to_tray, tr(lang, "Minimize to System Tray on close", "Thu gọn xuống khay hệ thống khi đóng"));
+                        let mut startup_val = self.run_at_startup;
+                        if ui
+                            .checkbox(
+                                &mut startup_val,
+                                tr(lang, "Start with Windows / System", "Tự khởi động cùng hệ thống"),
+                            )
+                            .changed()
+                        {
+                            match set_run_at_startup(startup_val) {
+                                Ok(()) => {
+                                    self.run_at_startup = startup_val;
+                                    self.set_toast(if startup_val {
+                                        tr(lang, "Enabled Run at startup", "Đã bật tự khởi động")
+                                    } else {
+                                        tr(lang, "Disabled Run at startup", "Đã tắt tự khởi động")
+                                    });
+                                }
+                                Err(e) => {
+                                    self.set_toast(format!("Startup setting failed: {e}"));
+                                }
+                            }
+                        }
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -3202,19 +3380,8 @@ impl RustyShotApp {
                             if let Some(maybe_spec) = captured {
                                 self.capturing_hotkey = None;
                                 if let Some(spec) = maybe_spec {
-                                    match target {
-                                        HotkeyTarget::Region => self.config.region_hotkey = spec.clone(),
-                                        HotkeyTarget::Fullscreen => self.config.fullscreen_hotkey = spec.clone(),
-                                        HotkeyTarget::Record => self.config.record_hotkey = spec.clone(),
-                                    }
-                                    let _ = self.storage.save_config(&self.config);
-                                    if let Some(ref mut hk) = self.hotkeys {
-                                        self.hotkey_status = hk.reregister(
-                                            &self.config.region_hotkey,
-                                            &self.config.fullscreen_hotkey,
-                                            &self.config.record_hotkey,
-                                        );
-                                    }
+                                    self.set_hotkey_value(target, spec.clone());
+                                    self.save_and_reregister_hotkeys();
                                     self.set_toast(format!("Hotkey saved: {spec}"));
                                 }
                             }
@@ -3225,19 +3392,23 @@ impl RustyShotApp {
                                 (HotkeyTarget::Region, "Region:", "Ctrl+Shift+S"),
                                 (HotkeyTarget::Fullscreen, "Fullscreen:", "Ctrl+Shift+F"),
                                 (HotkeyTarget::Record, "Record Toggle:", "Ctrl+Shift+R"),
+                                (HotkeyTarget::LastRegion, "Last Region:", ""),
+                                (HotkeyTarget::Ocr, "OCR Extract:", ""),
+                                (HotkeyTarget::Qr, "Scan QR:", ""),
+                                (HotkeyTarget::Ruler, "Ruler:", ""),
                             ];
                             for (target, label, default_spec) in rows {
                                 ui.label(label);
-                                let current = match target {
-                                    HotkeyTarget::Region => &self.config.region_hotkey,
-                                    HotkeyTarget::Fullscreen => &self.config.fullscreen_hotkey,
-                                    HotkeyTarget::Record => &self.config.record_hotkey,
-                                };
+                                let current = self.hotkey_value(target);
                                 let is_listening = self.capturing_hotkey == Some(target);
                                 let btn_text = if is_listening {
                                     RichText::new("⌨ Press keys... (Esc cancel)")
                                         .color(Color32::from_rgb(56, 189, 248))
                                         .strong()
+                                } else if current.trim().is_empty() {
+                                    RichText::new(tr(lang, "  (not set)  ", "  (chưa gán)  "))
+                                        .monospace()
+                                        .color(Color32::from_rgb(100, 116, 139))
                                 } else {
                                     RichText::new(format!("  {current}  "))
                                         .monospace()
@@ -3255,51 +3426,36 @@ impl RustyShotApp {
                                 }
                                 if ui.small_button("PrtSc").on_hover_text("Assign single PrintScreen key").clicked() {
                                     self.capturing_hotkey = None;
-                                    match target {
-                                        HotkeyTarget::Region => self.config.region_hotkey = "PrintScreen".to_string(),
-                                        HotkeyTarget::Fullscreen => self.config.fullscreen_hotkey = "PrintScreen".to_string(),
-                                        HotkeyTarget::Record => self.config.record_hotkey = "PrintScreen".to_string(),
-                                    }
-                                    let _ = self.storage.save_config(&self.config);
-                                    if let Some(ref mut hk) = self.hotkeys {
-                                        self.hotkey_status = hk.reregister(
-                                            &self.config.region_hotkey,
-                                            &self.config.fullscreen_hotkey,
-                                            &self.config.record_hotkey,
-                                        );
-                                    }
+                                    self.set_hotkey_value(target, "PrintScreen".to_string());
+                                    self.save_and_reregister_hotkeys();
                                     self.set_toast("Hotkey saved: PrintScreen");
                                 }
-                                if ui.small_button("↺ Reset").on_hover_text(format!("Reset to {default_spec}")).clicked() {
+                                let reset_label = if default_spec.is_empty() {
+                                    tr(lang, "✕ Clear", "✕ Xoá")
+                                } else {
+                                    tr(lang, "↺ Reset", "↺ Mặc định")
+                                };
+                                let reset_tip = if default_spec.is_empty() {
+                                    "Unset optional hotkey".to_string()
+                                } else {
+                                    format!("Reset to {default_spec}")
+                                };
+                                if ui.small_button(reset_label).on_hover_text(reset_tip).clicked() {
                                     self.capturing_hotkey = None;
-                                    match target {
-                                        HotkeyTarget::Region => self.config.region_hotkey = default_spec.to_string(),
-                                        HotkeyTarget::Fullscreen => self.config.fullscreen_hotkey = default_spec.to_string(),
-                                        HotkeyTarget::Record => self.config.record_hotkey = default_spec.to_string(),
+                                    self.set_hotkey_value(target, default_spec.to_string());
+                                    self.save_and_reregister_hotkeys();
+                                    if default_spec.is_empty() {
+                                        self.set_toast(tr(lang, "Hotkey cleared", "Đã xoá phím tắt"));
+                                    } else {
+                                        self.set_toast(format!("Reset hotkey to {default_spec}"));
                                     }
-                                    let _ = self.storage.save_config(&self.config);
-                                    if let Some(ref mut hk) = self.hotkeys {
-                                        self.hotkey_status = hk.reregister(
-                                            &self.config.region_hotkey,
-                                            &self.config.fullscreen_hotkey,
-                                            &self.config.record_hotkey,
-                                        );
-                                    }
-                                    self.set_toast(format!("Reset hotkey to {default_spec}"));
                                 }
                                 ui.end_row();
                             }
                         });
                         ui.add_space(8.0);
                         if ui.button(tr(lang, "💾 Save & Apply Settings", "💾 Lưu & Áp dụng cài đặt")).clicked() {
-                            let _ = self.storage.save_config(&self.config);
-                            if let Some(ref mut hk) = self.hotkeys {
-                                self.hotkey_status = hk.reregister(
-                                    &self.config.region_hotkey,
-                                    &self.config.fullscreen_hotkey,
-                                    &self.config.record_hotkey,
-                                );
-                            }
+                            self.save_and_reregister_hotkeys();
                             self.set_toast(tr(lang, "Settings saved", "Đã lưu cài đặt"));
                         }
 
